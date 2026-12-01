@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KRB3 Auto Loader
 // @namespace    krb3.trickle
-// @version      1.27.1
+// @version      1.31.0
 // @description  Drop a csX file or scrape Rodeo, verify each csX in Rodeo, look up the live SSP door, and trickle to the door UUID.
 // @match        https://sortcenter-menu-na.amazon.com/containerization/trickle*
 // @match        https://trans-logistics.amazon.com/ssp/dock/hrz/ob*
@@ -534,8 +534,12 @@
     });
     return out;
   }
-  async function buildPlan(items) {
-    queue = [];
+  let planChain = Promise.resolve();
+  function buildPlan(items, append) { const p = planChain.then(() => buildPlanNow(items, append)); planChain = p.catch(() => {}); return p; }
+  async function buildPlanNow(items, append) {
+    if (!append) queue = [];
+    const have = new Set(queue.filter(q => q.status !== 'moved' && q.status !== 'failed').map(q => q.csx));
+    items = items.filter(it => !have.has(it.csx));                     // don't add the same csX twice
     setStatus(`Verifying ${items.length} csX in Rodeo...`);
     for (const it of items) {
       if (stopFlag) break;
@@ -559,8 +563,8 @@
       } catch (e) { q.note = 'Rodeo error: ' + e.message; }
       queue.push(q); render();
     }
-    const n = queue.filter(q => q.status === 'ready').length;
-    setStatus(`Plan ready: ${n} to trickle, ${queue.length - n} skipped. Review, then Run.`);
+    const n = queue.filter(q => q.status === 'ready').length, dests = new Set(queue.filter(q => q.status === 'ready').map(q => q.dest)).size;
+    setStatus(`Plan ready: ${n} to trickle across ${dests} destination${dests === 1 ? '' : 's'}, ${queue.filter(q => q.status === 'skip').length} skipped. Review, then Run.`);
   }
   async function run(limit, resumed) {
     stopFlag = false;
@@ -642,6 +646,9 @@
 
       <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:6px">
         <span id="tk-dw-info" style="color:#555"></span>
+        <button id="tk-qall" title="Add every checked csX on every loading trailer to the trickle queue" style="font-weight:700;background:#d4f5d4;border:1px solid #188038;padding:4px 10px">➕ Queue all checked</button>
+        <button id="tk-chkpast" title="Check every past-CPT csX (before today) on every loading trailer, so Queue picks them up" style="font-weight:700;padding:4px 10px">☑ Check all past CPTs</button>
+        <button id="tk-dwell3" title="Every Rodeo PickingPicked csX with a CPT before today, all destinations" style="font-weight:700;background:#e8f0fe;border:1px solid #1a4d8f;padding:4px 10px">🖨 All Past Dwells</button>
         <button id="tk-dwell" title="PickingPicked csX with a CPT before today, for destinations with a loading trailer" style="font-weight:700;background:#fde0dc;border:1px solid #a50e0e;padding:4px 10px">🖨 Past CPTs</button>
         <button id="tk-dwell2" title="csX on any CPT from today on (current or future) with Rodeo dwell of 1 hour or more" style="font-weight:700;background:#fff3b0;border:1px solid #7a5c00;padding:4px 10px">🖨 Current CPT &gt;1h</button></div>
       <details style="margin-top:8px"><summary style="cursor:pointer;font-weight:700">Load from file / paste / Rodeo scrape</summary>
@@ -719,13 +726,15 @@
   const selOvr = {};  // key -> Map(csX -> true/false) set by the user
   const isSel = (key, r, cpt) => { const m = selOvr[key]; return m && m.has(r.csx) ? m.get(r.csx) : false; };  // nothing checked until the user checks it
   const setSel = (key, csx, v) => { (selOvr[key] = selOvr[key] || new Map()).set(csx, v); };
+  let listSort = GM_getValue('tk_listSort', 'hi');   // hi = highest dwell first, lo = lowest first, grp = grouped by CPT
   function detail(list, key, cpt) {
     if (!list.length) return '<i style="color:#888">No PickingPicked csX for this destination.</i>';
     const cur = list.filter(r => r.cpt === cpt).sort((a, b) => dwellMin(b.dwell) - dwellMin(a.dwell));
     const byCpt = (a, b) => (a.cpt || '').localeCompare(b.cpt || '') || dwellMin(b.dwell) - dwellMin(a.dwell);
     const past = list.filter(r => r.cpt !== cpt && isPastCpt(r.cpt)).sort(byCpt);
     const later = list.filter(r => r.cpt !== cpt && !isPastCpt(r.cpt)).sort(byCpt);
-    const sorted = cur.concat(past, later);
+    const sorted = listSort === 'grp' ? cur.concat(past, later)
+      : list.slice().sort((a, b) => (listSort === 'lo' ? dwellMin(a.dwell) - dwellMin(b.dwell) : dwellMin(b.dwell) - dwellMin(a.dwell)) || (a.cpt || '').localeCompare(b.cpt || ''));
     const curOver = list.filter(r => !isPastCpt(r.cpt) && dwellMin(r.dwell) >= 60).length;
     const pastN = past.length;
     const row = r => {
@@ -744,6 +753,11 @@
       <button class="sp-past" data-k="${esc(key)}" ${past.length ? '' : 'disabled'} title="Check every csX from past CPTs">Check ${past.length} past-CPT</button>
       <button class="sp-print" data-d="${esc(key.split('|')[0])}" ${pastN ? '' : 'disabled'} title="Print this destination's csX with a CPT before today" style="font-weight:700;background:#fde0dc;border:1px solid #a50e0e">🖨 ${esc(key.split('|')[0])} past CPTs (${pastN})</button>
       <button class="sp-print2" data-d="${esc(key.split('|')[0])}" ${curOver ? '' : 'disabled'} title="Print this destination's current csX (any CPT from today on) with Rodeo dwell 1 hour or more" style="font-weight:700;background:#fff3b0;border:1px solid #7a5c00">🖨 current CPT &gt;1h (${curOver})</button>
+      <select class="sp-sort" title="Sort this list" style="margin-left:8px">
+        <option value="hi" ${listSort === 'hi' ? 'selected' : ''}>Sort: dwell highest first</option>
+        <option value="lo" ${listSort === 'lo' ? 'selected' : ''}>Sort: dwell lowest first</option>
+        <option value="grp" ${listSort === 'grp' ? 'selected' : ''}>Sort: this CPT, then past, then other</option>
+      </select>
       <input class="sp-filter" data-k="${esc(key)}" value="${esc(rowFilter[key] || '')}" placeholder="Filter (csX, outer, pool, CPT, 'past'…)" style="width:240px;margin-left:8px;font-family:monospace">
       <span class="sp-fcount" style="color:#555;margin-left:6px"></span>
       <div style="margin-top:3px;color:#555">${cur.length} on this CPT · <span style="color:#6a1b9a;font-weight:600">${past.length} on past CPTs</span> (purple, before today)${later.length ? ` · <span style="color:#555">${later.length} on another current CPT</span> (grey)` : ''}</div>
@@ -809,6 +823,7 @@
       });
       renderBoard();
     });
+    el('#sp-r').querySelectorAll('select.sp-sort').forEach(s => s.onchange = () => { listSort = s.value; GM_setValue('tk_listSort', listSort); s.blur(); renderBoard(); });
     el('#sp-r').querySelectorAll('button.sp-print').forEach(b => b.onclick = () => printDwell(b.dataset.d, b, 'past'));
     el('#sp-r').querySelectorAll('button.sp-print2').forEach(b => b.onclick = () => printDwell(b.dataset.d, b, 'current'));
     el('#sp-r').querySelectorAll('button.sp-cur').forEach(b => b.onclick = () => {
@@ -827,7 +842,7 @@
       if (!items.length) return setStatus('No csX checked for this trailer.');
       stopFlag = false;
       setStatus(`Verifying ${items.length} csX for ${l.dest} ${l.door} ${l.cpt}…`);
-      buildPlan(items.map(p => ({ csx: p.csx, dest: p.dest, door: l.door })));
+      buildPlan(items.map(p => ({ csx: p.csx, dest: p.dest, door: l.door })), true);
     });
   }
   async function findCsx() {
@@ -868,8 +883,7 @@
     out.innerHTML = html;
     out.querySelectorAll('button.tk-fq').forEach(b => b.onclick = () => {
       stopFlag = false;
-      const keep = queue.filter(x => x.csx !== b.dataset.c);
-      buildPlan([{ csx: b.dataset.c, dest: b.dataset.d }]).then(() => { queue = keep.concat(queue); render(); setStatus(`${b.dataset.c} added to the queue.`); });
+      buildPlan([{ csx: b.dataset.c, dest: b.dataset.d }], true).then(() => setStatus(`${b.dataset.c} added to the queue.`));
       b.textContent = 'Queued'; b.disabled = true;
     });
   }
@@ -884,6 +898,9 @@
     const byDest = {};
     loads.forEach(l => { (byDest[l.dest] = byDest[l.dest] || { doors: new Set(), cpts: new Set() }); byDest[l.dest].doors.add(l.door); byDest[l.dest].cpts.add(normCpt(l.cpt)); });
     const today = new Date().toLocaleDateString('en-CA');               // site-local YYYY-MM-DD
+    if (mode === 'all') return picked.filter(p => (p.cpt || '').slice(0, 10) < today)          // every PickingPicked csX with a CPT before today, any destination
+      .map(p => ({ ...p, onCur: false, doors: byDest[p.dest] ? [...byDest[p.dest].doors].join(' / ') : '-', curCpt: byDest[p.dest] ? [...byDest[p.dest].cpts].join(', ') : '-' }))
+      .sort((a, b) => a.dest.localeCompare(b.dest) || dwellMin(b.dwell) - dwellMin(a.dwell));
     const rows = picked.filter(p => {
         const d = byDest[p.dest]; if (!d) return false;
         if (mode === 'current') return (p.cpt || '').slice(0, 10) >= today && dwellMin(p.dwell) >= 60;   // current = any CPT from today on (incl. future VRIDs), Rodeo dwell 1h+
@@ -965,7 +982,7 @@
   async function printDwell(onlyDest, btnEl, mode) {
     mode = mode || 'past';
     let rows = dwellRows(mode).filter(r => !onlyDest || r.dest === onlyDest);
-    if (!rows.length) return alert(onlyDest ? `No ${mode === 'current' ? 'current-CPT csX over 1h' : 'past-CPT csX'} for ${onlyDest}.` : (mode === 'current' ? 'No current-CPT csX dwelling 1 hour or more.' : 'No past-CPT csX for the loading destinations.'));
+    if (!rows.length) return alert(onlyDest ? `No ${mode === 'current' ? 'current-CPT csX over 1h' : 'past-CPT csX'} for ${onlyDest}.` : (mode === 'current' ? 'No current-CPT csX dwelling 1 hour or more.' : mode === 'all' ? 'No PickingPicked csX with a CPT before today.' : 'No past-CPT csX for the loading destinations.'));
     const w = window.open('', '_blank'); // open now so the pop-up isn't blocked
     if (!w) return alert('Pop-up blocked — allow pop-ups for this site.');
     // ---- choose which CPT hours and dwell times to pull ----
@@ -977,6 +994,7 @@
     rows.forEach(r => { const h = hourOf(r); (hours[h] = hours[h] || { n: 0, dates: new Set() }).n++; hours[h].dates.add((r.cpt || '').slice(5, 10)); });
     const hk = Object.keys(hours).sort();
     const bkUsed = BK.filter(b => rows.some(r => bkOf(r) === b[0]));
+    const dk = [...new Set(rows.map(r => r.dest || '?'))].sort();
     w.document.write(`<!doctype html><html><head><title>Pick CPT hours and dwell</title><style>
       body{font:14px Arial,sans-serif;margin:20px} h1{font-size:18px;margin:0 0 4px} .sub{color:#555;margin-bottom:12px}
       h3{font-size:14px;margin:14px 0 4px}
@@ -988,34 +1006,39 @@
       button{font-size:14px;padding:6px 14px;margin-right:6px} #go{font-weight:700;background:#fef7e0;border:1px solid #b06000}
     </style></head><body>
       <h1>KRB3 Dwell Pick List${onlyDest ? ' — ' + esc(onlyDest) : ''}: choose what to pull</h1>
-      <div class="sub">${mode === 'current' ? 'Current CPTs (today + future), dwell 1h+' : 'Past CPTs (before today)'} · ${rows.length} csX total</div>
+      <div class="sub">${mode === 'current' ? 'Current CPTs (today + future), dwell 1h+' : mode === 'all' ? 'All past PickingPicked dwells (CPT before today), all destinations' : 'Past CPTs (before today)'} · ${rows.length} csX total</div>
       <h3>CPT hour <button class="sm" data-g="hr" data-v="1">All</button><button class="sm" data-g="hr" data-v="0">None</button></h3>
       ${hk.map(h => `<label class="h"><input type="checkbox" class="hr" value="${esc(h)}" checked><b>${esc(h)}</b>
         <span style="color:#666">${[...hours[h].dates].sort().join(', ')}</span><span class="n" data-h="${esc(h)}">${hours[h].n} csX</span></label>`).join('')}
+      <h3>Destination <button class="sm" data-g="ds" data-v="1">All</button><button class="sm" data-g="ds" data-v="0">None</button></h3>
+      <div class="dw">${dk.map(x => `<label class="d"><input type="checkbox" class="ds" value="${esc(x)}" checked><b>${esc(x)}</b> <span class="c" data-d="${esc(x)}"></span></label>`).join('')}</div>
       <h3>Dwell time (Rodeo) <button class="sm" data-g="dw" data-v="1">All</button><button class="sm" data-g="dw" data-v="0">None</button></h3>
       <div class="dw">${bkUsed.map(b => `<label class="d"><input type="checkbox" class="dw" value="${b[0]}" checked>${esc(b[1])} <span class="c" data-b="${b[0]}"></span></label>`).join('')}</div>
       <div style="margin-top:14px"><button id="go">Build pick list (<span id="cnt">${rows.length}</span> csX)</button></div>
     </body></html>`);
     w.document.close();
     const picks = await new Promise(resolve => {
-      const d = w.document, hb = [...d.querySelectorAll('input.hr')], db = [...d.querySelectorAll('input.dw')];
-      const sel = () => ({ h: new Set(hb.filter(b => b.checked).map(b => b.value)), b: new Set(db.filter(b => b.checked).map(b => b.value)) });
+      const d = w.document, hb = [...d.querySelectorAll('input.hr')], db = [...d.querySelectorAll('input.dw')], sb = [...d.querySelectorAll('input.ds')];
+      const sel = () => ({ h: new Set(hb.filter(b => b.checked).map(b => b.value)), b: new Set(db.filter(b => b.checked).map(b => b.value)), d: new Set(sb.filter(b => b.checked).map(b => b.value)) });
+      const ok = (r, s, skip) => (skip === 'h' || s.h.has(hourOf(r))) && (skip === 'b' || s.b.has(bkOf(r))) && (skip === 'd' || s.d.has(r.dest || '?'));
       const upd = () => {
         const s = sel();
-        d.getElementById('cnt').textContent = rows.filter(r => s.h.has(hourOf(r)) && s.b.has(bkOf(r))).length;
-        d.querySelectorAll('[data-b]').forEach(x => x.textContent = rows.filter(r => s.h.has(hourOf(r)) && bkOf(r) === x.dataset.b).length);
-        d.querySelectorAll('[data-h]').forEach(x => x.textContent = rows.filter(r => hourOf(r) === x.dataset.h && s.b.has(bkOf(r))).length + ' csX');
+        d.getElementById('cnt').textContent = rows.filter(r => ok(r, s)).length;
+        d.querySelectorAll('[data-b]').forEach(x => x.textContent = rows.filter(r => ok(r, s, 'b') && bkOf(r) === x.dataset.b).length);
+        d.querySelectorAll('[data-h]').forEach(x => x.textContent = rows.filter(r => ok(r, s, 'h') && hourOf(r) === x.dataset.h).length + ' csX');
+        d.querySelectorAll('[data-d]').forEach(x => x.textContent = rows.filter(r => ok(r, s, 'd') && (r.dest || '?') === x.dataset.d).length);
       };
-      [...hb, ...db].forEach(b => b.onchange = upd);
-      d.querySelectorAll('button.sm').forEach(btn => btn.onclick = () => { (btn.dataset.g === 'hr' ? hb : db).forEach(b => b.checked = btn.dataset.v === '1'); upd(); });
-      d.getElementById('go').onclick = () => { const s = sel(); if (!s.h.size || !s.b.size) return w.alert('Pick at least one CPT hour and one dwell range.');
-        if (!rows.some(r => s.h.has(hourOf(r)) && s.b.has(bkOf(r)))) return w.alert('No csX match that selection.'); resolve(s); };
+      [...hb, ...db, ...sb].forEach(b => b.onchange = upd);
+      d.querySelectorAll('button.sm').forEach(btn => btn.onclick = () => { ({ hr: hb, dw: db, ds: sb })[btn.dataset.g].forEach(b => b.checked = btn.dataset.v === '1'); upd(); });
+      d.getElementById('go').onclick = () => { const s = sel(); if (!s.h.size || !s.b.size || !s.d.size) return w.alert('Pick at least one CPT hour, destination and dwell range.');
+        if (!rows.some(r => ok(r, s))) return w.alert('No csX match that selection.'); resolve(s); };
       upd();
       const t = setInterval(() => { if (w.closed) { clearInterval(t); resolve(null); } }, 500);
     });
     if (!picks) return;
-    rows = rows.filter(r => picks.h.has(hourOf(r)) && picks.b.has(bkOf(r)));
+    rows = rows.filter(r => picks.h.has(hourOf(r)) && picks.b.has(bkOf(r)) && picks.d.has(r.dest || '?'));
     const hrsLabel = (picks.h.size === hk.length ? 'all CPT hours' : 'CPT ' + [...picks.h].sort().join(', ')) +
+      (picks.d.size === dk.length ? '' : ' · ' + [...picks.d].sort().join(', ')) +
       (picks.b.size === bkUsed.length ? '' : ' · dwell ' + BK.filter(b => picks.b.has(b[0])).map(b => b[1]).join(', '));
     w.document.open();
     w.document.write('<p style="font:14px Arial">Looking up last bin locations in FC Research… <span id="p">0</span>/' + rows.length + '</p>');
@@ -1093,7 +1116,7 @@
           <option value="vnd">VNA bin: descending</option>
         </select>
         <button onclick="print()" style="font-size:12px;padding:4px 10px;font-weight:700">Print</button></div>
-      <h1>KRB3 Dwell Pick List${onlyDest ? ' — ' + esc(onlyDest) : ''} — ${mode === 'current' ? 'CURRENT CPTs (today and future), Rodeo dwell 1 hour or more' : 'PAST CPTs (before today)'}</h1>
+      <h1>KRB3 Dwell Pick List${onlyDest ? ' — ' + esc(onlyDest) : ''} — ${mode === 'current' ? 'CURRENT CPTs (today and future), Rodeo dwell 1 hour or more' : mode === 'all' ? 'ALL PAST DWELLS — every PickingPicked csX with a CPT before today' : 'PAST CPTs (before today)'}</h1>
       <div class="sub">Generated ${esc(now)} · ${rows.length} csX across ${dests.length} destinations with a trailer Loading In Progress (${dests.map(esc).join(', ')}) · <b>${esc(hrsLabel)}</b> · <span id="mode"></span>
         ${picked.capped ? '<br><span class="warn">Rodeo page limit reached — list may be incomplete.</span>' : ''}
         ${authErr ? `<br><span class="warn">${esc(authErr)} — open FC Research in a tab, sign in, and print again.</span>` : missing ? `<br>${missing} csX had no bin in FC Research container history.` : ''}</div>
@@ -1132,9 +1155,30 @@
     el('#tk-dw-info').textContent = 'Dwell lists:';
     el('#tk-dwell').textContent = `🖨 Past CPTs (${n})`;
     el('#tk-dwell2').textContent = `🖨 Current CPT >1h (${n2})`;
+    el('#tk-dwell3').textContent = `🖨 All Past Dwells (${dwellRows('all').length})`;
   };
   el('#tk-dwell').onclick = () => printDwell(null, el('#tk-dwell'), 'past');
   el('#tk-dwell2').onclick = () => printDwell(null, el('#tk-dwell2'), 'current');
+  el('#tk-dwell3').onclick = () => printDwell(null, el('#tk-dwell3'), 'all');
+  el('#tk-qall').onclick = () => {
+    const ssp = GM_getValue('ssp_doors', null);
+    const loads = ssp ? ssp.rows.filter(r => isLoading(r.status)) : [];
+    const items = [], seen = new Set();
+    loads.forEach(l => { const cpt = normCpt(l.cpt), key = l.dest + '|' + l.door;
+      picked.filter(p => p.dest === l.dest && isSel(key, p, cpt)).forEach(p => { if (!seen.has(p.csx)) { seen.add(p.csx); items.push({ csx: p.csx, dest: p.dest, door: l.door }); } }); });
+    if (!items.length) return setStatus('Nothing checked on any trailer.');
+    stopFlag = false;
+    setStatus(`Verifying ${items.length} checked csX across ${new Set(items.map(i => i.dest)).size} destinations…`);
+    buildPlan(items, true);
+  };
+  el('#tk-chkpast').onclick = () => {
+    const ssp = GM_getValue('ssp_doors', null);
+    const loads = ssp ? ssp.rows.filter(r => isLoading(r.status)) : [];
+    let n = 0;
+    loads.forEach(l => picked.filter(p => p.dest === l.dest && isPastCpt(p.cpt)).forEach(p => { setSel(l.dest + '|' + l.door, p.csx, true); n++; }));
+    renderBoard();
+    setStatus(n ? `Checked ${n} past-CPT csX across ${loads.length} trailers. Click Queue on a trailer row to add them.` : 'No past-CPT csX on the loading trailers.');
+  };
   setInterval(dwInfo, 15000);
   (() => {
     const r = GM_getValue('tk_resume', null);
