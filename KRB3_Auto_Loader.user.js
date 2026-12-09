@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         KRB3 Auto Loader
 // @namespace    krb3.trickle
-// @version      1.31.0
+// @version      1.35.3
 // @description  Drop a csX file or scrape Rodeo, verify each csX in Rodeo, look up the live SSP door, and trickle to the door UUID.
 // @match        https://sortcenter-menu-na.amazon.com/containerization/trickle*
+// @match        https://sortcenter-menu-na.amazon.com/containerization/flow*
+// @match        https://sortcenter-menu-na.amazon.com/containerization/*
 // @match        https://trans-logistics.amazon.com/ssp/dock/hrz/ob*
 // @match        https://track.relay.amazon.dev/*
 // @grant        GM_xmlhttpRequest
@@ -15,13 +17,24 @@
 // @connect      rodeo-iad.amazon.com
 // @connect      qi-fcresearch-na.corp.amazon.com
 // @run-at       document-start
+// @noframes
 // ==/UserScript==
 
 (function () {
   'use strict';
+  // Only one copy may run per page (prevents duplicate panels if two versions are installed)
+  const ME = (typeof GM_info !== 'undefined' && GM_info.script.version) || '0';
+  const W0 = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  if (W0.__krb3AutoLoader) { console.warn('KRB3 Auto Loader: another copy (' + W0.__krb3AutoLoader + ') is already running here — this copy (' + ME + ') will not start. Delete the extra script in Tampermonkey.'); return; }
+  W0.__krb3AutoLoader = ME;
+  document.documentElement.setAttribute('data-krb3-autoloader', ME);
   if (location.host === 'track.relay.amazon.dev') { relayHelper(); return; }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(MAIN, 300)); else MAIN();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(MAIN, 300), { once: true }); else MAIN();
   function MAIN() {
+    if (window.top !== window.self) return;                                   // frames: never draw a panel
+    if (document.getElementById('tk-wrap') || W0.__krb3Main) return;          // already drawn on this page
+    if (location.host === 'sortcenter-menu-na.amazon.com' && !/\/(trickle|flow)/i.test(location.pathname)) return;   // menu page: no panel
+    W0.__krb3Main = true;
 
   const SITE = 'KRB3';
   const RODEO = 'https://rodeo-iad.amazon.com/' + SITE;
@@ -420,7 +433,7 @@
   function resolveDoor(dest, prefer) {
     const ov = overrides();
     if (ov[dest]) return { door: ov[dest], src: 'override' };
-    if (prefer && /^DD\d{3}$/.test(prefer)) return { door: prefer, src: 'trailer row ' + prefer };
+    if (prefer && /^DD\d{3}$/.test(prefer)) return { door: prefer, src: 'selected door ' + prefer };
     const ssp = GM_getValue('ssp_doors', null);
     if (!ssp) return { door: null, src: 'no SSP data — open the SSP OB page in another tab' };
     const ageMin = (Date.now() - ssp.ts) / 60000;
@@ -442,11 +455,15 @@
     return [...document.body.children].filter(e => e !== own && e.tagName !== 'SCRIPT')
       .map(e => e.innerText || '').join(' ').replace(/\s+/g, ' ');
   };
-  function getInput() { return document.querySelector('input[type=text]'); }
+  function getInput() {
+    return [...document.querySelectorAll('input')].find(i => !i.closest('#tk-wrap') && (!i.getAttribute('type') || /^(text|search)$/i.test(i.type)) && i.offsetParent !== null);
+  }
+  const isFlow = () => /flow/i.test(location.pathname) || /Scan to identify|Scan package/i.test(bodyText());
   async function scan(value) {
     const inp = getInput();
     if (!inp) throw new Error('scan input not found');
     inp.focus();
+    const beforeScan = bodyText();
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
     setter.call(inp, value);
     inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -455,7 +472,7 @@
     }
     await sleep(700);
     // Fallback if the page ignored the synthetic Enter
-    if (getInput() === inp && inp.value === value) {
+    if (getInput() === inp && inp.value === value && bodyText() === beforeScan) {   // only if Trickle did nothing at all — never submit twice
       const btn = document.querySelector('form input[type=submit]');
       if (btn) btn.click(); else if (inp.form) inp.form.requestSubmit();
     }
@@ -478,9 +495,9 @@
   // Make sure Trickle is back at "Scan container to move" before scanning a csX.
   // Try the page's own [X] first; if that doesn't reset it, reload and resume the run.
   async function ensureReady(remaining) {
-    if (pageState() === 'ready' && !/wrong barcode|Error occurred/i.test(bodyText())) return true;
+    if (pageState() === 'ready') return true;
     const x = [...document.querySelectorAll('div,a,span,button')].find(e => e.textContent.trim() === '[X]' && !e.closest('#tk-wrap'));
-    if (x) { x.click(); const ok = await waitFor(() => pageState() === 'ready', 4000); if (ok && !/wrong barcode/i.test(bodyText())) return true; }
+    if (x) { x.click(); const ok = await waitFor(() => pageState() === 'ready', 4000); if (ok) return true; }
     const prev = GM_getValue('tk_resume', null) || {};
     const tries = (prev.tries || 0) + 1;
     if (tries > 2) {
@@ -488,9 +505,9 @@
       setStatus('Stopped: Trickle screen would not reset after 2 reloads. Click Trickle\'s [X] or refresh, then Run again.');
       return false;
     }
-    GM_setValue('tk_resume', { ts: Date.now(), queue, remaining: remaining.map(q => q.csx), tries });
+    GM_setValue('tk_resume', { ts: Date.now(), queue, remaining: remaining.map(q => q.csx), tries, ver: (typeof GM_info !== 'undefined' && GM_info.script.version) || '' });
     setStatus('Resetting Trickle screen (reload) — the run will continue automatically…');
-    location.href = TRICKLE_URL;
+    location.href = isFlow() ? location.href : TRICKLE_URL;
     await sleep(15000);   // page is unloading
     return false;
   }
@@ -501,11 +518,14 @@
     const s1 = await waitFor(() => {
       const t = bodyText();
       if (t === before) return null;
-      if (/wrong barcode|Error occurred|not found|invalid/i.test(t)) return 'error';
-      if (/Scan destination/i.test(t) && t.includes(item.csx)) return 'dest';
+      if (/Unable to find trailer|Do not load container/i.test(t)) return 'notrailer';
+      if (!t.includes(item.csx)) return null;
+      if (/Scan destination/i.test(t)) return 'dest';
+      if (/wrong barcode|wrong FC|wrong fulfil|different FC|another FC|Error occurred|not found|invalid|not allowed|cannot|can't|unable/i.test(t)) return 'error';
       return null;
     });
-    if (s1 !== 'dest') return { ok: false, note: s1 === 'error' ? 'rejected on csX scan: ' + snippet() : 'no destination prompt for this csX (timeout)', halt: s1 !== 'error', reset: true };
+    if (s1 === 'notrailer') return { ok: false, notrailer: true, note: `Trickle: "Unable to find trailer. Do not load container." — no trailer for ${item.dest} in Sort Center. Not loaded — see leadership / try FLOW`, halt: false, reset: false };
+    if (s1 !== 'dest') return { ok: false, note: s1 === 'error' ? ('rejected by Trickle on csX scan' + (/wrong FC|different FC|another FC/i.test(bodyText()) ? ' (wrong FC — not a KRB3 container)' : ' (wrong barcode / not a valid SC container)') + ' — skipped') : 'no destination prompt for this csX (timeout) — skipped', halt: false, reset: true };
     const sf = (bodyText().match(/Stacking filter\s+([A-Z0-9]{4})_/i) || [])[1];
     if (sf && sf.toUpperCase() !== item.dest) {
       return { ok: false, note: `STOPPED: Trickle shows ${sf}, expected ${item.dest}. Not scanned to a door.`, halt: true, reset: true };
@@ -544,6 +564,19 @@
     for (const it of items) {
       if (stopFlag) break;
       const q = { csx: it.csx, dest: it.dest, wp: '', door: '', uuid: '', status: 'skip', note: '' };
+      if (it.manual && it.door) {                       // manual door override: use that door and the destination loading there
+        let r = null; try { r = await verifyInRodeo(it.csx); } catch (e) {}
+        const at = [...new Set(((GM_getValue('ssp_doors', null) || { rows: [] }).rows).filter(x => x.door === it.door && isLoading(x.status)).map(x => x.dest))];
+        q.wp = r ? r.wp || '' : 'not in Rodeo';
+        q.dest = at[0] || (r && r.dest) || it.dest || '';
+        if (!r && !isFlow()) q.note = 'not in KRB3 Rodeo — Trickle rejects these (wrong barcode / wrong FC). Use the FLOW page for these — skip';
+        else if (r && /^Loaded$/i.test(r.wp)) q.note = 'already Loaded — skip';
+        else if (!DOOR_UUID[it.door]) q.note = `${it.door} has no trusted UUID`;
+        else if (!q.dest) q.note = `(Override) ${it.door} isn't loading anything on SSP and Rodeo has no destination — can't set a destination`;
+        else { q.door = it.door; q.uuid = DOOR_UUID[it.door]; q.status = 'ready'; q.override = true;
+          q.note = '(Override)' + (at.length > 1 ? ` — ${it.door} loading ${at.join('/')}` : '') + (r && r.dest && r.dest !== q.dest ? ` — Rodeo dest ${r.dest}` : '') + (!r ? ' — not found in Rodeo' : ''); }
+        queue.push(q); render(); continue;
+      }
       try {
         const r = it.wp ? it : await verifyInRodeo(it.csx);
         if (!r) q.note = 'not found in Rodeo (typo / ICQA / deleted / re-stowed?)';
@@ -557,7 +590,14 @@
             const d = resolveDoor(q.dest, it.door);
             if (!d.door) q.note = d.src;
             else if (!DOOR_UUID[d.door]) q.note = `${d.door} has no trusted UUID`;
-            else { q.door = d.door; q.uuid = DOOR_UUID[d.door]; q.status = 'ready'; q.note = (q.note ? q.note + '; ' : '') + 'door via ' + d.src; }
+            else {
+              q.door = d.door; q.uuid = DOOR_UUID[d.door]; q.status = 'ready'; q.note = (q.note ? q.note + '; ' : '') + 'door via ' + d.src;
+              if (it.manual) {
+                const at = ((GM_getValue('ssp_doors', null) || { rows: [] }).rows).filter(r => r.door === d.door && isLoading(r.status)).map(r => r.dest);
+                if (at.length && !at.includes(q.dest)) q.note += ` — ⚠ ${d.door} is loading ${[...new Set(at)].join('/')}, this case is ${q.dest}`;
+                else if (!at.length) q.note += ` — ⚠ nothing loading at ${d.door} on SSP`;
+              }
+            }
           }
         }
       } catch (e) { q.note = 'Rodeo error: ' + e.message; }
@@ -566,13 +606,84 @@
     const n = queue.filter(q => q.status === 'ready').length, dests = new Set(queue.filter(q => q.status === 'ready').map(q => q.dest)).size;
     setStatus(`Plan ready: ${n} to trickle across ${dests} destination${dests === 1 ? '' : 's'}, ${queue.filter(q => q.status === 'skip').length} skipped. Review, then Run.`);
   }
+  // ---------- FLOW mode: scan the dock door once, then every csX for that door ----------
+  // Fresh FLOW page = waiting for the dock door scan. Only "Scan package / Add a package" means a door is already open.
+  const flowState = () => { const t = bodyText(); if (/Scan package|Add a package/i.test(t)) return 'pkg'; return 'door'; };
+  const pageX = () => [...document.querySelectorAll('div,a,span,button')].find(e => e.textContent.trim() === '[X]' && !e.closest('#tk-wrap'));
+  async function flowReset() {
+    if (flowState() === 'door') return true;
+    const x = pageX(); if (x) { x.click(); await waitFor(() => flowState() === 'door', 5000); }
+    if (flowState() !== 'door') { location.reload(); }
+    return flowState() === 'door';
+  }
+  const flowMsg = () => (bodyText().split(/Scan package/i).pop() || '').trim().slice(0, 160);
+  const ERR = /wrong|error|invalid|not found|unable|cannot|can't|already|mismatch|not allowed|does not|failed/i;
+  async function runFlow(limit) {
+    stopFlag = false;
+    let todo = queue.filter(q => q.status === 'ready'); if (limit) todo = todo.slice(0, limit);
+    if (!todo.length) return setStatus('Nothing ready to run.');
+    const groups = [];
+    todo.forEach(q => { let g = groups.find(x => x.door === q.door); if (!g) { g = { door: q.door, uuid: q.uuid, items: [] }; groups.push(g); } g.items.push(q); });
+    if (!confirm(`FLOW: ${todo.length} container(s) into ${groups.length} door(s) — ${groups.map(g => g.door + ' ×' + g.items.length).join(', ')}. These are REAL moves.`)) return;
+    for (const g of groups) {
+      if (stopFlag) { setStatus('Stopped by user.'); break; }
+      // If FLOW is already on "Scan package" for the right destination, keep using it — no door scan needed.
+      const curSf = () => ((bodyText().match(/Stacking filter\s+(?:[A-Z0-9]{3,5}\s*-\s*>\s*)?([A-Z0-9]{4})/i) || [])[1] || '').toUpperCase();
+      const want = [...new Set(g.items.map(q => (q.dest || '').toUpperCase()))];
+      let d;
+      if (flowState() === 'pkg' && want.length === 1 && curSf() === want[0]) {
+        d = 'pkg'; setStatus(`FLOW: already on ${want[0]} — scanning packages…`);
+      } else {
+        if (!(await flowReset())) { setStatus(`Halted: FLOW is open on ${curSf() || 'another'} destination and [X] didn't return to "Scan to identify". Open FLOW fresh from the Sort Center menu, then Run again.`); break; }
+        setStatus(`FLOW: scanning door ${g.door}…`);
+        const b0 = bodyText(); await scan(g.uuid);
+        d = await waitFor(() => { const t = bodyText(); if (t === b0) return null; if (/no active containers/i.test(t)) return 'noactive'; if (/Scan package|Add a package|Container ID\s+YTR/i.test(t)) return 'pkg'; if (ERR.test(t) && !/Failed to fetch container info/i.test(t)) return 'err'; return null; }, 10000);
+      }
+      if (d !== 'pkg') {
+        g.items.forEach(q => { q.status = 'failed'; q.note = d === 'noactive' ? `FLOW: "Scanned area has no active containers" — ${g.door} has no trailer attached in Sort Center. Attach/open the trailer at ${g.door} (see leadership), then Run again` : `door ${g.door} not accepted by FLOW` + (d === 'err' ? ': ' + bodyText().slice(0, 140) : ' (timeout)'); log.push({ time: new Date().toISOString(), ...q }); });
+        render(); await flowReset(); continue;
+      }
+      const head = bodyText();
+      const trailer = (head.match(/(?:Trailer|Container) ID\s+(YTR\S+|\S+)/i) || [])[1] || '';
+      const sf = ((head.match(/Stacking filter\s+(?:[A-Z0-9]{3,5}\s*-\s*>\s*)?([A-Z0-9]{4})/i) || [])[1] || '').toUpperCase();
+      for (const q of g.items) {
+        if (stopFlag) break;
+        if (!queue.includes(q) || q.status !== 'ready') continue;
+        if (sf && q.dest && sf !== q.dest.toUpperCase()) {
+          q.status = 'failed'; q.note = `not scanned: ${g.door} is loading ${sf}, case is ${q.dest}`; render(); continue;
+        }
+        setStatus(`FLOW ${g.door} → ${trailer || sf}: scanning ${q.csx}…`);
+        const b1 = bodyText(); await scan(q.csx);
+        const okRe = new RegExp('Added package\\W*' + q.csx, 'i');
+        const r = await waitFor(() => {
+          const t = bodyText();
+          if (okRe.test(t)) return 'ok';
+          if (t === b1) return null;
+          if (!/Scan package/i.test(t)) return 'lost';
+          if (ERR.test(flowMsg().replace(/Failed to fetch container info/ig, ''))) return 'err';
+          return null;
+        }, 10000);
+        q.status = r === 'ok' ? 'moved' : 'failed';
+        q.note = r === 'ok' ? `moved -> ${trailer} (FLOW ${g.door})` : r === 'err' ? 'rejected by FLOW: ' + flowMsg() : r === 'lost' ? 'FLOW left the Scan package screen' : 'no confirmation from FLOW (timeout)';
+        log.push({ time: new Date().toISOString(), ...q }); render();
+        if (r === 'lost') break;                     // next door group will reset the screen
+        await sleep(700);
+      }
+    }
+    const m = queue.filter(q => q.status === 'moved').length;
+    setStatus(`FLOW done. Moved ${m}. See table / export log.`);
+  }
+
   async function run(limit, resumed) {
+    if (isFlow()) return runFlow(limit);
     stopFlag = false;
     const todo = queue.filter(q => q.status === 'ready').slice(0, limit || undefined);
     if (!todo.length) { GM_setValue('tk_resume', null); return setStatus('Nothing ready to run.'); }
     if (!resumed && !confirm(`Trickle ${todo.length} container(s)? These are REAL moves.`)) return;
+    const noTrailer = {};
     for (let n = 0; n < todo.length; n++) {
       const q = todo[n];
+      if (noTrailer[q.dest] >= 2) { q.status = 'failed'; q.note = `skipped: Trickle can't find a trailer for ${q.dest} (2 cases in a row). See leadership / use FLOW`; render(); continue; }
       if (stopFlag) { setStatus('Stopped by user.'); break; }
       if (!queue.includes(q) || q.status !== 'ready') continue; // removed with ✕
       if (!(await ensureReady(todo.slice(n)))) return;           // page reloading; run resumes after load
@@ -580,6 +691,8 @@
       let res;
       try { res = await trickleOne(q); } catch (e) { res = { ok: false, note: e.message, halt: true, reset: true }; }
       q.status = res.ok ? 'moved' : 'failed'; q.note = res.note;
+      noTrailer[q.dest] = res.notrailer ? (noTrailer[q.dest] || 0) + 1 : 0;
+      const rs = GM_getValue('tk_resume', null); if (rs && rs.tries) GM_setValue('tk_resume', { ...rs, tries: 0 });
       log.push({ time: new Date().toISOString(), ...q }); render();
       if (res.reset) {
         // clear the half-finished screen so nothing carries into the next scan
@@ -623,7 +736,7 @@
   <div id="tk-wrap" style="position:fixed;top:8px;right:8px;width:900px;height:88vh;box-sizing:border-box;min-width:480px;min-height:120px;resize:both;overflow:auto;z-index:99999;
        background:#fff;border:2px solid #232f3e;border-radius:8px;font:13px sans-serif;box-shadow:0 4px 16px #0005">
     <div id="tk-hdr" title="Drag to move · drag any edge or corner to resize · double-click to reset" style="position:sticky;top:0;z-index:3;background:#232f3e;color:#fff;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">
-      <b style="font-size:14px">⠿ KRB3 Auto Loader</b>
+      <b style="font-size:14px">⠿ KRB3 Auto Loader <span style="font-weight:400;font-size:11px;opacity:.75">v${(typeof GM_info !== 'undefined' && GM_info.script.version) || ''}</span> <span id="tk-mode" style="font-size:11px;background:#fff3b0;color:#232f3e;border-radius:3px;padding:0 5px"></span></b>
       <span><button id="tk-vrid" title="VRID compliance: past not completed, today, future already started" style="font-weight:700">📋 VRID compliance</button> <button id="tk-ref">Refresh Rodeo</button>
         <button id="tk-zo" title="Smaller text">A−</button><button id="tk-zi" title="Bigger text">A+</button>
         <button id="tk-min" title="Collapse">–</button></span></div>
@@ -646,16 +759,19 @@
 
       <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:6px">
         <span id="tk-dw-info" style="color:#555"></span>
-        <button id="tk-qall" title="Add every checked csX on every loading trailer to the trickle queue" style="font-weight:700;background:#d4f5d4;border:1px solid #188038;padding:4px 10px">➕ Queue all checked</button>
-        <button id="tk-chkpast" title="Check every past-CPT csX (before today) on every loading trailer, so Queue picks them up" style="font-weight:700;padding:4px 10px">☑ Check all past CPTs</button>
+        <button id="tk-q2h" title="Add every csX on each loading trailer's CURRENT CPT with Rodeo dwell of 2 hours or more to the queue" style="font-weight:700;background:#ffe0b2;border:1px solid #b06000;padding:4px 10px">➕ Queue Current CPT &gt;2h</button>
+        <button id="tk-q1h" title="Add every csX on each loading trailer's CURRENT CPT with Rodeo dwell of 1 hour or more to the queue" style="font-weight:700;background:#fff3b0;border:1px solid #7a5c00;padding:4px 10px">➕ Queue Current CPT &gt;1h</button>
+        <button id="tk-qcur" title="Add EVERY csX on each loading trailer's CURRENT CPT (any dwell) to the queue" style="font-weight:700;background:#fff3b0;border:1px solid #7a5c00;padding:4px 10px">➕ Queue all Current CPT</button>
         <button id="tk-dwell3" title="Every Rodeo PickingPicked csX with a CPT before today, all destinations" style="font-weight:700;background:#e8f0fe;border:1px solid #1a4d8f;padding:4px 10px">🖨 All Past Dwells</button>
-        <button id="tk-dwell" title="PickingPicked csX with a CPT before today, for destinations with a loading trailer" style="font-weight:700;background:#fde0dc;border:1px solid #a50e0e;padding:4px 10px">🖨 Past CPTs</button>
-        <button id="tk-dwell2" title="csX on any CPT from today on (current or future) with Rodeo dwell of 1 hour or more" style="font-weight:700;background:#fff3b0;border:1px solid #7a5c00;padding:4px 10px">🖨 Current CPT &gt;1h</button></div>
+        <button id="tk-dwell" title="PickingPicked csX with a CPT before today, for destinations with a loading trailer" style="font-weight:700;background:#fde0dc;border:1px solid #a50e0e;padding:4px 10px">🖨 Past CPTs</button></div>
       <details style="margin-top:8px"><summary style="cursor:pointer;font-weight:700">Load from file / paste / Rodeo scrape</summary>
         <div id="tk-drop" style="border:2px dashed #999;padding:10px;text-align:center;margin:6px 0">
           Drop a .txt / .csv with csX IDs (optional dest per line, e.g. <code>csXA4GjXNV7 - SCK6</code>)<br>
           <input type="file" id="tk-file" accept=".txt,.csv"></div>
         <textarea id="tk-paste" rows="3" style="width:100%" placeholder="...or paste csX list here"></textarea>
+        <div style="margin:4px 0">Scan into dock door:
+          <select id="tk-mdoor" style="font-size:13px;padding:2px 4px;min-width:260px"><option value="">Auto — SSP door for each destination</option></select>
+          <span style="color:#555">(applies to dropped files and pasted lists)</span></div>
         <button id="tk-plan-list">Verify list</button>
         <div style="margin-top:6px">Date <input id="tk-date" type="date"> CPT <input id="tk-time" type="time" value="16:00">
           Process path <input id="tk-pp" value="PPTransConDays2CasePicking" style="width:200px">
@@ -676,6 +792,7 @@
         <tbody id="tk-rows"></tbody></table>
     </div></div>`;
   document.body.appendChild(panel);
+  setInterval(() => { const m = el('#tk-mode'); if (m) m.textContent = isFlow() ? 'FLOW mode' : 'TRICKLE mode'; }, 1000);
 
   // ---------- Loading-trailer board (SSP feed + Rodeo PickingPicked) ----------
   let picked = [], pickedTs = 0, pickedErr = '';
@@ -1154,35 +1271,43 @@
     const n = dwellRows('past').length, n2 = dwellRows('current').length;
     el('#tk-dw-info').textContent = 'Dwell lists:';
     el('#tk-dwell').textContent = `🖨 Past CPTs (${n})`;
-    el('#tk-dwell2').textContent = `🖨 Current CPT >1h (${n2})`;
+    const paint = (id, n, label, onColor, onBorder, onText) => { const e = el(id); if (!e) return;
+      e.textContent = `➕ ${label} (${n})`;
+      e.style.background = n ? onColor : '#188038'; e.style.borderColor = n ? onBorder : '#0d652d'; e.style.color = n ? onText : '#fff'; };
+    paint('#tk-q2h', curDwell(120).length, 'Queue Current CPT >2h', '#d93025', '#a50e0e', '#fff');
+    paint('#tk-q1h', curDwell(60).length, 'Queue Current CPT >1h', '#fff3b0', '#7a5c00', '#000');
+    paint('#tk-qcur', curDwell(-1).length, 'Queue all Current CPT', '#fff3b0', '#7a5c00', '#000');
     el('#tk-dwell3').textContent = `🖨 All Past Dwells (${dwellRows('all').length})`;
   };
   el('#tk-dwell').onclick = () => printDwell(null, el('#tk-dwell'), 'past');
-  el('#tk-dwell2').onclick = () => printDwell(null, el('#tk-dwell2'), 'current');
-  el('#tk-dwell3').onclick = () => printDwell(null, el('#tk-dwell3'), 'all');
-  el('#tk-qall').onclick = () => {
+  // csX on each loading trailer's own (current) CPT with Rodeo dwell >= minMin minutes, paired with that trailer's door
+  function curDwell(minMin) {
     const ssp = GM_getValue('ssp_doors', null);
-    const loads = ssp ? ssp.rows.filter(r => isLoading(r.status)) : [];
+    const loads = ssp ? ssp.rows.filter(r => isLoading(r.status)).sort((a, b) => normCpt(a.cpt).localeCompare(normCpt(b.cpt))) : [];
     const items = [], seen = new Set();
-    loads.forEach(l => { const cpt = normCpt(l.cpt), key = l.dest + '|' + l.door;
-      picked.filter(p => p.dest === l.dest && isSel(key, p, cpt)).forEach(p => { if (!seen.has(p.csx)) { seen.add(p.csx); items.push({ csx: p.csx, dest: p.dest, door: l.door }); } }); });
-    if (!items.length) return setStatus('Nothing checked on any trailer.');
+    loads.forEach(l => { const cpt = normCpt(l.cpt);
+      picked.filter(p => p.dest === l.dest && p.cpt === cpt && (minMin < 0 || dwellMin(p.dwell) >= minMin))
+        .forEach(p => { if (!seen.has(p.csx)) { seen.add(p.csx); items.push({ csx: p.csx, dest: p.dest, door: l.door }); } }); });
+    return items;
+  }
+  function queueCurDwell(minMin, label) {
+    const items = curDwell(minMin);
+    if (!items.length) return setStatus(`No current-CPT csX dwelling ${label} on the loading trailers.`);
+    if (!confirm(`Add ${items.length} current-CPT csX dwelling ${label} (${new Set(items.map(i => i.dest)).size} destinations) to the queue?\nOnly do this after bins, IOL and dock have been verified.`)) return;
     stopFlag = false;
-    setStatus(`Verifying ${items.length} checked csX across ${new Set(items.map(i => i.dest)).size} destinations…`);
+    setStatus(`Verifying ${items.length} current-CPT csX dwelling ${label}…`);
     buildPlan(items, true);
-  };
-  el('#tk-chkpast').onclick = () => {
-    const ssp = GM_getValue('ssp_doors', null);
-    const loads = ssp ? ssp.rows.filter(r => isLoading(r.status)) : [];
-    let n = 0;
-    loads.forEach(l => picked.filter(p => p.dest === l.dest && isPastCpt(p.cpt)).forEach(p => { setSel(l.dest + '|' + l.door, p.csx, true); n++; }));
-    renderBoard();
-    setStatus(n ? `Checked ${n} past-CPT csX across ${loads.length} trailers. Click Queue on a trailer row to add them.` : 'No past-CPT csX on the loading trailers.');
-  };
-  setInterval(dwInfo, 15000);
+  }
+  el('#tk-q2h').onclick = () => queueCurDwell(120, '2h+');
+  el('#tk-q1h').onclick = () => queueCurDwell(60, '1h+');
+  el('#tk-qcur').onclick = () => queueCurDwell(-1, 'any time');
+  ['#tk-q2h','#tk-q1h','#tk-qcur'].forEach(id => { const e = el(id); const f = e.onclick; e.onclick = async () => { await f(); setTimeout(dwInfo, 300); }; });
+  el('#tk-dwell3').onclick = () => printDwell(null, el('#tk-dwell3'), 'all');
+
+  setInterval(dwInfo, 15000); setTimeout(dwInfo, 1500);
   (() => {
     const r = GM_getValue('tk_resume', null);
-    if (!r || Date.now() - r.ts > 3 * 60000) { if (r) GM_setValue('tk_resume', null); return; }
+    if (!r || Date.now() - r.ts > 3 * 60000 || r.ver !== ((typeof GM_info !== 'undefined' && GM_info.script.version) || '')) { if (r) GM_setValue('tk_resume', null); return; }
     if (!(r.queue || []).some(q => q.status === 'ready')) { GM_setValue('tk_resume', null); return; }
     queue = r.queue; render();
     GM_setValue('tk_resume', { ...r, queue: [], ts: Date.now() });   // keep the reload count until the run finishes
@@ -1261,7 +1386,7 @@
   // Clear queue
   el('#tk-clear').onclick = () => {
     if (queue.some(q => q.status === 'ready') && !confirm('Clear the queue? (Already-moved containers are not affected.)')) return;
-    stopFlag = true; queue = []; render(); setStatus('Queue cleared.');
+    stopFlag = true; queue = []; GM_setValue('tk_resume', null); render(); setStatus('Queue cleared (saved run state cleared too).');
   };
 
   el('#tk-date').value = new Date().toLocaleDateString('en-CA');
@@ -1274,7 +1399,24 @@
   };
   showSsp(); setInterval(showSsp, 15000);
 
-  const fromText = t => { stopFlag = false; buildPlan(parseDropped(t)); };
+  const fromText = t => {
+    stopFlag = false;
+    const door = el('#tk-mdoor').value;
+    buildPlan(parseDropped(t).map(x => door ? { ...x, door, manual: true } : x)).then(() => {
+      const warn = queue.filter(q => q.status === 'ready' && /⚠/.test(q.note)).length;
+      if (warn) setStatus(`Plan ready — ${warn} case(s) going to ${door}, which isn't loading their destination. Check the notes before you Run.`);
+    });
+  };
+  const fillDoors = () => {
+    const s = el('#tk-mdoor'), keep = s.value;
+    const loads = ((GM_getValue('ssp_doors', null) || { rows: [] }).rows).filter(r => isLoading(r.status));
+    s.innerHTML = '<option value="">Auto — SSP door for each destination</option>' + Object.keys(DOOR_UUID).sort().map(d => {
+      const at = [...new Set(loads.filter(r => r.door === d).map(r => r.dest))];
+      return `<option value="${d}">${d}${at.length ? ' — loading ' + at.join('/') : ' — not loading'}</option>`;
+    }).join('');
+    s.value = keep;
+  };
+  fillDoors(); setInterval(() => { if (document.activeElement !== el('#tk-mdoor')) fillDoors(); }, 15000);
   el('#tk-file').onchange = e => e.target.files[0] && e.target.files[0].text().then(fromText);
   const drop = el('#tk-drop');
   drop.ondragover = e => { e.preventDefault(); drop.style.background = '#eef'; };
@@ -1378,3 +1520,4 @@
     }, 1500);
   }
 })();
+
