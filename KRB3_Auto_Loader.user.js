@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KRB3 Auto Loader
 // @namespace    krb3.trickle
-// @version      1.36.1
+// @version      1.36.5
 // @description  Drop a csX file or scrape Rodeo, verify each csX in Rodeo, look up the live SSP door, and trickle to the door UUID.
 // @match        https://sortcenter-menu-na.amazon.com/containerization/trickle*
 // @match        https://sortcenter-menu-na.amazon.com/containerization/flow*
@@ -724,7 +724,15 @@
   // ---------- UI ----------
   const el = s => document.querySelector(s);
   function setStatus(s) { el('#tk-status').textContent = s; }
+  function renderLeft() {
+    const e = document.querySelector('#tk-left'); if (!e) return;
+    const left = queue.filter(q => q.status === 'ready').length, done = queue.filter(q => q.status === 'moved').length, bad = queue.filter(q => q.status === 'failed').length;
+    if (!queue.length) { e.textContent = ''; e.style.background = ''; return; }
+    e.textContent = `${left} left to load · ${done} loaded` + (bad ? ` · ${bad} failed` : '');
+    e.style.background = left ? '#fff3b0' : '#d4f5d4'; e.style.color = left ? '#5a4500' : '#0d652d';
+  }
   function render() {
+    setTimeout(renderLeft, 0);
     const color = { ready: '#1a73e8', moved: '#188038', failed: '#d93025', skip: '#80868b' };
     el('#tk-rows').innerHTML = queue.map(q =>
       `<tr><td>${q.csx}</td><td>${q.dest}</td><td>${q.wp}</td><td>${q.door}</td>
@@ -741,8 +749,8 @@
   <div id="tk-wrap" style="position:fixed;top:8px;right:8px;width:900px;height:88vh;box-sizing:border-box;min-width:480px;min-height:120px;resize:both;overflow:auto;z-index:99999;
        background:#fff;border:2px solid #232f3e;border-radius:8px;font:13px sans-serif;box-shadow:0 4px 16px #0005">
     <div id="tk-hdr" title="Drag to move · drag any edge or corner to resize · double-click to reset" style="position:sticky;top:0;z-index:3;background:#232f3e;color:#fff;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">
-      <b style="font-size:14px">⠿ KRB3 Auto Loader <span style="font-weight:400;font-size:11px;opacity:.75">v${(typeof GM_info !== 'undefined' && GM_info.script.version) || ''}</span> <span id="tk-mode" style="font-size:11px;background:#fff3b0;color:#232f3e;border-radius:3px;padding:0 5px"></span></b>
-      <span><button id="tk-vrid" title="VRID compliance: past not completed, today, future already started" style="font-weight:700">📋 VRID compliance</button> <button id="tk-ref">Refresh Rodeo</button> <button id="tk-upd" title="Check GitHub for a newer version of this tool (right-click to change the update link)" style="font-weight:700">⟳ Check for update</button>
+      <b style="font-size:14px">⠿ KRB3 Auto Loader <span style="font-weight:400;font-size:11px;opacity:.75">v${(typeof GM_info !== 'undefined' && GM_info.script.version) || ''}</span> <span id="tk-mode" style="display:none;font-size:11px;background:#fff3b0;color:#232f3e;border-radius:3px;padding:0 5px"></span></b>
+      <span><button id="tk-vrid" title="VRID compliance: past not completed, today, future already started" style="font-weight:700;display:none">📋 VRID compliance</button> <button id="tk-ref" style="display:none">Refresh Rodeo</button> <button id="tk-upd" title="Check GitHub for a newer version of this tool (right-click to change the update link)" style="font-weight:700">⟳ Check for update</button>
         <button id="tk-zo" title="Smaller text">A−</button><button id="tk-zi" title="Bigger text">A+</button>
         <button id="tk-min" title="Collapse">–</button></span></div>
     <div id="tk-body" style="padding:8px">
@@ -784,11 +792,11 @@
 
       <div style="font-weight:700;font-size:14px;margin:10px 0 4px">Trickle queue</div>
       <div id="tk-ssp" style="color:#555;margin-bottom:4px"></div>
-      <button id="tk-test">Run FIRST only</button>
-      <button id="tk-run">Run all ready</button>
+      <button id="tk-run" style="font-weight:700">Run all ready</button>
       <button id="tk-stop" style="color:#d93025">Stop</button>
       <button id="tk-export">Export log</button>
       <button id="tk-clear" title="Empty the queue (does not undo moves)">Clear</button>
+      <span id="tk-left" style="margin-left:10px;font-weight:700;padding:2px 8px;border-radius:4px"></span>
       <div id="tk-status" style="margin:6px 0;font-weight:600">Idle.</div>
       <table style="width:100%;border-collapse:collapse" border="1" cellpadding="3">
         <thead style="background:#f1f3f4"><tr><th>csX</th><th>Dest</th><th>Work pool</th><th>Door</th><th>Status</th><th>Note</th><th style="width:32px"></th></tr></thead>
@@ -1299,7 +1307,7 @@
     const items = curDwell(minMin, cpt);
     const where = cpt ? ` for the ${cpt} CPT` : '';
     if (!items.length) return setStatus(`No current-CPT csX dwelling ${label}${where} on the loading trailers.`);
-    if (!confirm(`Add ${items.length} csX dwelling ${label}${where} (${[...new Set(items.map(i => i.dest))].join(', ')}) to the queue?\nOnly do this after bins, IOL and dock have been verified.`)) return;
+    if (!confirm(`Add ${items.length} csX dwelling ${label}${where} (${[...new Set(items.map(i => i.dest))].join(', ')}) to the queue?`)) return;
     stopFlag = false;
     setStatus(`Verifying ${items.length} csX dwelling ${label}${where}…`);
     buildPlan(items, true);
@@ -1485,7 +1493,6 @@
       buildPlan(rows);
     } catch (e) { setStatus('Rodeo scrape failed: ' + e.message); }
   };
-  el('#tk-test').onclick = () => run(1);
   el('#tk-run').onclick = () => run(0);
   el('#tk-stop').onclick = () => { stopFlag = true; setStatus('Stopping after current container...'); };
   el('#tk-export').onclick = exportLog;
