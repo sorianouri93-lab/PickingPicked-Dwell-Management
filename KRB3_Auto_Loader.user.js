@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KRB3 Auto Loader
 // @namespace    krb3.trickle
-// @version      1.36
+// @version      1.36.1
 // @description  Drop a csX file or scrape Rodeo, verify each csX in Rodeo, look up the live SSP door, and trickle to the door UUID.
 // @match        https://sortcenter-menu-na.amazon.com/containerization/trickle*
 // @match        https://sortcenter-menu-na.amazon.com/containerization/flow*
@@ -1285,17 +1285,19 @@
     const loads = ssp ? ssp.rows.filter(r => isLoading(r.status)).sort((a, b) => normCpt(a.cpt).localeCompare(normCpt(b.cpt))) : [];
     const items = [], seen = new Set();
     loads.forEach(l => { const cpt = normCpt(l.cpt);
-      if (onlyCpt && cpt !== onlyCpt) return;
+      if (onlyCpt && cptTime(cpt) !== onlyCpt) return;
       picked.filter(p => p.dest === l.dest && p.cpt === cpt && (minMin < 0 || dwellMin(p.dwell) >= minMin))
         .forEach(p => { if (!seen.has(p.csx)) { seen.add(p.csx); items.push({ csx: p.csx, dest: p.dest, door: l.door, cpt }); } }); });
     return items;
   }
   const currentCpts = () => { const ssp = GM_getValue('ssp_doors', null);
-    return [...new Set((ssp ? ssp.rows.filter(r => isLoading(r.status)) : []).map(r => normCpt(r.cpt)).filter(Boolean))].sort(); };
-  const cptLabel = c => { const m = String(c).match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}:\d{2})/); return m ? `${m[2]}/${m[3]} ${m[4]}` : c; };
+    return [...new Set((ssp ? ssp.rows.filter(r => isLoading(r.status)) : []).map(r => cptTime(normCpt(r.cpt))).filter(Boolean))].sort(); };
+  // CPT time of day only (04:00 / 16:00 / 23:58) — buttons split by time frame, not by date
+  function cptTime(c) { return (String(c || '').match(/(\d{1,2}:\d{2})/) || [])[1] || ''; }
+  const cptLabel = c => c;
   function queueCurDwell(minMin, label, cpt) {
     const items = curDwell(minMin, cpt);
-    const where = cpt ? ` for CPT ${cptLabel(cpt)}` : '';
+    const where = cpt ? ` for the ${cpt} CPT` : '';
     if (!items.length) return setStatus(`No current-CPT csX dwelling ${label}${where} on the loading trailers.`);
     if (!confirm(`Add ${items.length} csX dwelling ${label}${where} (${[...new Set(items.map(i => i.dest))].join(', ')}) to the queue?\nOnly do this after bins, IOL and dock have been verified.`)) return;
     stopFlag = false;
@@ -1306,7 +1308,7 @@
   // One row of the three queue buttons per CPT time frame (red/yellow while cases remain, green at 0)
   function renderQGroups() {
     const box = el('#tk-qgroups'); if (!box) return;
-    const cpts = currentCpts(); if (!cpts.length) cpts.push('');
+    let cpts = currentCpts(); if (cpts.length < 2) cpts = [''];   // one CPT time frame -> normal single row like before
     const btn = (n, label, cpt, min, on, bd, tx) => {
       const b = document.createElement('button');
       b.textContent = `➕ ${label} (${n})`;
@@ -1317,12 +1319,13 @@
     box.replaceChildren(...cpts.map(c => {
       const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:6px;align-items:center;flex-wrap:wrap';
       const tag = document.createElement('b'); tag.textContent = c ? `CPT ${cptLabel(c)}` : 'Current CPT'; tag.style.cssText = 'min-width:92px;font-size:12px';
-      const dests = [...new Set((GM_getValue('ssp_doors', null)?.rows || []).filter(r => isLoading(r.status) && normCpt(r.cpt) === c).map(r => r.dest))];
+      const dests = c ? [...new Set((GM_getValue('ssp_doors', null)?.rows || []).filter(r => isLoading(r.status) && cptTime(normCpt(r.cpt)) === c).map(r => r.dest))] : [];
       tag.title = dests.join(', ');
-      row.append(tag,
-        btn(curDwell(120, c || undefined).length, 'Queue >2h', c, 120, '#d93025', '#a50e0e', '#fff'),
-        btn(curDwell(60, c || undefined).length, 'Queue >1h', c, 60, '#fff3b0', '#7a5c00', '#000'),
-        btn(curDwell(-1, c || undefined).length, 'Queue all', c, -1, '#fff3b0', '#7a5c00', '#000'));
+      if (c) row.append(tag);
+      row.append(
+        btn(curDwell(120, c || undefined).length, c ? 'Queue >2h' : 'Queue Current CPT >2h', c, 120, '#d93025', '#a50e0e', '#fff'),
+        btn(curDwell(60, c || undefined).length, c ? 'Queue >1h' : 'Queue Current CPT >1h', c, 60, '#fff3b0', '#7a5c00', '#000'),
+        btn(curDwell(-1, c || undefined).length, c ? 'Queue all' : 'Queue all Current CPT', c, -1, '#fff3b0', '#7a5c00', '#000'));
       if (dests.length) { const d = document.createElement('span'); d.textContent = dests.join(' · '); d.style.cssText = 'font-size:11px;color:#555'; row.append(d); }
       return row; }));
   }
