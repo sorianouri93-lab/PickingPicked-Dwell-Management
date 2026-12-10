@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KRB3 Auto Loader
 // @namespace    krb3.trickle
-// @version      1.35.3
+// @version      1.36
 // @description  Drop a csX file or scrape Rodeo, verify each csX in Rodeo, look up the live SSP door, and trickle to the door UUID.
 // @match        https://sortcenter-menu-na.amazon.com/containerization/trickle*
 // @match        https://sortcenter-menu-na.amazon.com/containerization/flow*
@@ -14,10 +14,15 @@
 // @grant        unsafeWindow
 // @grant        GM_addElement
 // @grant        GM_info
+// @grant        GM_openInTab
 // @connect      rodeo-iad.amazon.com
+// @connect      raw.githubusercontent.com
+// @connect      github.com
 // @connect      qi-fcresearch-na.corp.amazon.com
 // @run-at       document-start
 // @noframes
+// @updateURL    https://raw.githubusercontent.com/sorianouri93-lab/PickingPicked-Dwell-Management/main/KRB3_Auto_Loader.user.js
+// @downloadURL  https://raw.githubusercontent.com/sorianouri93-lab/PickingPicked-Dwell-Management/main/KRB3_Auto_Loader.user.js
 // ==/UserScript==
 
 (function () {
@@ -737,7 +742,7 @@
        background:#fff;border:2px solid #232f3e;border-radius:8px;font:13px sans-serif;box-shadow:0 4px 16px #0005">
     <div id="tk-hdr" title="Drag to move · drag any edge or corner to resize · double-click to reset" style="position:sticky;top:0;z-index:3;background:#232f3e;color:#fff;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">
       <b style="font-size:14px">⠿ KRB3 Auto Loader <span style="font-weight:400;font-size:11px;opacity:.75">v${(typeof GM_info !== 'undefined' && GM_info.script.version) || ''}</span> <span id="tk-mode" style="font-size:11px;background:#fff3b0;color:#232f3e;border-radius:3px;padding:0 5px"></span></b>
-      <span><button id="tk-vrid" title="VRID compliance: past not completed, today, future already started" style="font-weight:700">📋 VRID compliance</button> <button id="tk-ref">Refresh Rodeo</button>
+      <span><button id="tk-vrid" title="VRID compliance: past not completed, today, future already started" style="font-weight:700">📋 VRID compliance</button> <button id="tk-ref">Refresh Rodeo</button> <button id="tk-upd" title="Check GitHub for a newer version of this tool (right-click to change the update link)" style="font-weight:700">⟳ Check for update</button>
         <button id="tk-zo" title="Smaller text">A−</button><button id="tk-zi" title="Bigger text">A+</button>
         <button id="tk-min" title="Collapse">–</button></span></div>
     <div id="tk-body" style="padding:8px">
@@ -759,9 +764,7 @@
 
       <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:6px">
         <span id="tk-dw-info" style="color:#555"></span>
-        <button id="tk-q2h" title="Add every csX on each loading trailer's CURRENT CPT with Rodeo dwell of 2 hours or more to the queue" style="font-weight:700;background:#ffe0b2;border:1px solid #b06000;padding:4px 10px">➕ Queue Current CPT &gt;2h</button>
-        <button id="tk-q1h" title="Add every csX on each loading trailer's CURRENT CPT with Rodeo dwell of 1 hour or more to the queue" style="font-weight:700;background:#fff3b0;border:1px solid #7a5c00;padding:4px 10px">➕ Queue Current CPT &gt;1h</button>
-        <button id="tk-qcur" title="Add EVERY csX on each loading trailer's CURRENT CPT (any dwell) to the queue" style="font-weight:700;background:#fff3b0;border:1px solid #7a5c00;padding:4px 10px">➕ Queue all Current CPT</button>
+        <span id="tk-qgroups" style="display:flex;flex-direction:column;gap:4px"></span>
         <button id="tk-dwell3" title="Every Rodeo PickingPicked csX with a CPT before today, all destinations" style="font-weight:700;background:#e8f0fe;border:1px solid #1a4d8f;padding:4px 10px">🖨 All Past Dwells</button>
         <button id="tk-dwell" title="PickingPicked csX with a CPT before today, for destinations with a loading trailer" style="font-weight:700;background:#fde0dc;border:1px solid #a50e0e;padding:4px 10px">🖨 Past CPTs</button></div>
       <details style="margin-top:8px"><summary style="cursor:pointer;font-weight:700">Load from file / paste / Rodeo scrape</summary>
@@ -1271,37 +1274,84 @@
     const n = dwellRows('past').length, n2 = dwellRows('current').length;
     el('#tk-dw-info').textContent = 'Dwell lists:';
     el('#tk-dwell').textContent = `🖨 Past CPTs (${n})`;
-    const paint = (id, n, label, onColor, onBorder, onText) => { const e = el(id); if (!e) return;
-      e.textContent = `➕ ${label} (${n})`;
-      e.style.background = n ? onColor : '#188038'; e.style.borderColor = n ? onBorder : '#0d652d'; e.style.color = n ? onText : '#fff'; };
-    paint('#tk-q2h', curDwell(120).length, 'Queue Current CPT >2h', '#d93025', '#a50e0e', '#fff');
-    paint('#tk-q1h', curDwell(60).length, 'Queue Current CPT >1h', '#fff3b0', '#7a5c00', '#000');
-    paint('#tk-qcur', curDwell(-1).length, 'Queue all Current CPT', '#fff3b0', '#7a5c00', '#000');
+    renderQGroups();
     el('#tk-dwell3').textContent = `🖨 All Past Dwells (${dwellRows('all').length})`;
   };
   el('#tk-dwell').onclick = () => printDwell(null, el('#tk-dwell'), 'past');
   // csX on each loading trailer's own (current) CPT with Rodeo dwell >= minMin minutes, paired with that trailer's door
-  function curDwell(minMin) {
+  // csX on each loading trailer's own (current) CPT with Rodeo dwell >= minMin minutes (minMin<0 = any), optionally only one CPT
+  function curDwell(minMin, onlyCpt) {
     const ssp = GM_getValue('ssp_doors', null);
     const loads = ssp ? ssp.rows.filter(r => isLoading(r.status)).sort((a, b) => normCpt(a.cpt).localeCompare(normCpt(b.cpt))) : [];
     const items = [], seen = new Set();
     loads.forEach(l => { const cpt = normCpt(l.cpt);
+      if (onlyCpt && cpt !== onlyCpt) return;
       picked.filter(p => p.dest === l.dest && p.cpt === cpt && (minMin < 0 || dwellMin(p.dwell) >= minMin))
-        .forEach(p => { if (!seen.has(p.csx)) { seen.add(p.csx); items.push({ csx: p.csx, dest: p.dest, door: l.door }); } }); });
+        .forEach(p => { if (!seen.has(p.csx)) { seen.add(p.csx); items.push({ csx: p.csx, dest: p.dest, door: l.door, cpt }); } }); });
     return items;
   }
-  function queueCurDwell(minMin, label) {
-    const items = curDwell(minMin);
-    if (!items.length) return setStatus(`No current-CPT csX dwelling ${label} on the loading trailers.`);
-    if (!confirm(`Add ${items.length} current-CPT csX dwelling ${label} (${new Set(items.map(i => i.dest)).size} destinations) to the queue?\nOnly do this after bins, IOL and dock have been verified.`)) return;
+  const currentCpts = () => { const ssp = GM_getValue('ssp_doors', null);
+    return [...new Set((ssp ? ssp.rows.filter(r => isLoading(r.status)) : []).map(r => normCpt(r.cpt)).filter(Boolean))].sort(); };
+  const cptLabel = c => { const m = String(c).match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}:\d{2})/); return m ? `${m[2]}/${m[3]} ${m[4]}` : c; };
+  function queueCurDwell(minMin, label, cpt) {
+    const items = curDwell(minMin, cpt);
+    const where = cpt ? ` for CPT ${cptLabel(cpt)}` : '';
+    if (!items.length) return setStatus(`No current-CPT csX dwelling ${label}${where} on the loading trailers.`);
+    if (!confirm(`Add ${items.length} csX dwelling ${label}${where} (${[...new Set(items.map(i => i.dest))].join(', ')}) to the queue?\nOnly do this after bins, IOL and dock have been verified.`)) return;
     stopFlag = false;
-    setStatus(`Verifying ${items.length} current-CPT csX dwelling ${label}…`);
+    setStatus(`Verifying ${items.length} csX dwelling ${label}${where}…`);
     buildPlan(items, true);
+    setTimeout(dwInfo, 300);
   }
-  el('#tk-q2h').onclick = () => queueCurDwell(120, '2h+');
-  el('#tk-q1h').onclick = () => queueCurDwell(60, '1h+');
-  el('#tk-qcur').onclick = () => queueCurDwell(-1, 'any time');
-  ['#tk-q2h','#tk-q1h','#tk-qcur'].forEach(id => { const e = el(id); const f = e.onclick; e.onclick = async () => { await f(); setTimeout(dwInfo, 300); }; });
+  // One row of the three queue buttons per CPT time frame (red/yellow while cases remain, green at 0)
+  function renderQGroups() {
+    const box = el('#tk-qgroups'); if (!box) return;
+    const cpts = currentCpts(); if (!cpts.length) cpts.push('');
+    const btn = (n, label, cpt, min, on, bd, tx) => {
+      const b = document.createElement('button');
+      b.textContent = `➕ ${label} (${n})`;
+      b.style.cssText = `font-weight:700;padding:4px 10px;border:1px solid ${n ? bd : '#0d652d'};background:${n ? on : '#188038'};color:${n ? tx : '#fff'}`;
+      b.onclick = () => queueCurDwell(min, min === 120 ? '2h+' : min === 60 ? '1h+' : 'any time', cpt || undefined);
+      return b;
+    };
+    box.replaceChildren(...cpts.map(c => {
+      const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:6px;align-items:center;flex-wrap:wrap';
+      const tag = document.createElement('b'); tag.textContent = c ? `CPT ${cptLabel(c)}` : 'Current CPT'; tag.style.cssText = 'min-width:92px;font-size:12px';
+      const dests = [...new Set((GM_getValue('ssp_doors', null)?.rows || []).filter(r => isLoading(r.status) && normCpt(r.cpt) === c).map(r => r.dest))];
+      tag.title = dests.join(', ');
+      row.append(tag,
+        btn(curDwell(120, c || undefined).length, 'Queue >2h', c, 120, '#d93025', '#a50e0e', '#fff'),
+        btn(curDwell(60, c || undefined).length, 'Queue >1h', c, 60, '#fff3b0', '#7a5c00', '#000'),
+        btn(curDwell(-1, c || undefined).length, 'Queue all', c, -1, '#fff3b0', '#7a5c00', '#000'));
+      if (dests.length) { const d = document.createElement('span'); d.textContent = dests.join(' · '); d.style.cssText = 'font-size:11px;color:#555'; row.append(d); }
+      return row; }));
+  }
+  // ---------- Update check (GitHub) ----------
+  const DEFAULT_UPD = 'https://raw.githubusercontent.com/sorianouri93-lab/PickingPicked-Dwell-Management/main/KRB3_Auto_Loader.user.js';
+  const updUrl = () => GM_getValue('upd_url', '') || DEFAULT_UPD;
+  const cmpVer = (a, b) => { const pa = String(a).split('.').map(n => +n || 0), pb = String(b).split('.').map(n => +n || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0) ? 1 : -1; } return 0; };
+  let updRemote = null;
+  function checkUpdate(manual) {
+    const b = el('#tk-upd'); if (!b) return;
+    if (updRemote && cmpVer(updRemote, ME) > 0 && manual) { try { GM_openInTab(updUrl() + '?t=' + Date.now(), { active: true }); } catch (_) { window.open(updUrl(), '_blank'); } return; }
+    b.textContent = '⟳ Checking…';
+    GM_xmlhttpRequest({ method: 'GET', url: updUrl() + '?t=' + Date.now(), timeout: 15000,
+      onload: r => {
+        const v = r.status === 200 && ((r.responseText.match(/@version\s+([\d.]+)/) || [])[1]);
+        if (!v) { b.textContent = '⚠ Update check failed'; b.style.background = '#fde0dc'; b.title = `Could not read ${updUrl()} (HTTP ${r.status}). Right-click to set the GitHub raw link.`; return; }
+        updRemote = v;
+        if (cmpVer(v, ME) > 0) { b.textContent = `⬆ Update to v${v}`; b.style.background = '#f90'; b.style.color = '#232f3e'; b.title = `v${v} is on GitHub (you have v${ME}). Click to install.`; }
+        else { b.textContent = '✓ Up to date'; b.style.background = '#d4f5d4'; b.style.color = '#0d652d'; b.title = `v${ME} is the latest on GitHub. Checked ${new Date().toLocaleTimeString()}. Click to check again.`; }
+      },
+      onerror: () => { b.textContent = '⚠ Update check failed'; b.style.background = '#fde0dc'; },
+      ontimeout: () => { b.textContent = '⚠ Update check timed out'; b.style.background = '#fde0dc'; } });
+  }
+  el('#tk-upd').onclick = () => checkUpdate(true);
+  el('#tk-upd').oncontextmenu = e => { e.preventDefault();
+    const u = prompt('GitHub RAW link to KRB3_Auto_Loader.user.js (blank = default):', updUrl());
+    if (u !== null) { GM_setValue('upd_url', u.trim()); updRemote = null; checkUpdate(false); } };
+  setTimeout(() => checkUpdate(false), 4000); setInterval(() => checkUpdate(false), 30 * 60000);
   el('#tk-dwell3').onclick = () => printDwell(null, el('#tk-dwell3'), 'all');
 
   setInterval(dwInfo, 15000); setTimeout(dwInfo, 1500);
@@ -1520,4 +1570,3 @@
     }, 1500);
   }
 })();
-
