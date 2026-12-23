@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KRB3 Auto Loader
 // @namespace    krb3.trickle
-// @version      1.39.3
+// @version      1.39.4
 // @description  Drop a csX file or scrape Rodeo, verify each csX in Rodeo, look up the live SSP door, and trickle to the door UUID.
 // @match        https://sortcenter-menu-na.amazon.com/containerization/trickle*
 // @match        https://sortcenter-menu-na.amazon.com/containerization/flow*
@@ -625,7 +625,18 @@
     return out;
   }
   let planChain = Promise.resolve();
-  function buildPlan(items, append) { const p = planChain.then(() => buildPlanNow(items, append)); planChain = p.catch(() => {}); return p; }
+  function buildPlan(items, append) { planBusy++; const p = planChain.then(() => buildPlanNow(items, append)).finally(() => { planBusy--; }); planChain = p.catch(() => {}); return p; }
+  // While a run is going, keep picking up csX that finish verifying. Returns true when more are ready, false when nothing is left.
+  async function waitMoreReady() {
+    while (!stopFlag) {
+      if (queue.some(q => q.status === 'ready')) return true;
+      if (planBusy <= 0) return false;
+      const st = document.querySelector('#tk-status'); if (st) st.textContent = 'Waiting for more csX to finish verifying in Rodeo… (run continues automatically)';
+      await bgSleep(500);
+    }
+    return false;
+  }
+  let planBusy = 0;
   async function buildPlanNow(items, append) {
     if (!append) queue = [];
     const have = new Set(queue.filter(q => q.status !== 'moved' && q.status !== 'failed').map(q => q.csx));
@@ -809,7 +820,7 @@
     }
     return false;
   }
-  async function runFlow(limit, resumed) {
+  async function runFlow(limit, resumed, cont) {
     stopFlag = false;
     let todo = queue.filter(q => q.status === 'ready'); if (limit) todo = todo.slice(0, limit);
     if (!todo.length) { GM_setValue(FR_KEY, null); return setStatus('Nothing ready to run.'); }
@@ -820,7 +831,7 @@
     const saved = resumed ? ((frGet() || {}).order || []) : [];
     if (saved.length) groups.sort((a, b) => (saved.indexOf(a.dest) + 1 || 999) - (saved.indexOf(b.dest) + 1 || 999));   // keep the order picked at the start
     else groups.sort((a, b) => b.items.length - a.items.length);
-    if (!resumed && !confirm(`FLOW: ${todo.length} container(s), loaded by destination (biggest first):\n${groups.map((g, i) => `${i + 1}. ${g.dest} → ${g.door} ×${g.items.length}`).join('\n')}\n\nThe tool switches doors by itself between destinations. These are REAL moves.`)) return;
+    if (!resumed && !cont && !confirm(`FLOW: ${todo.length} container(s), loaded by destination (biggest first):\n${groups.map((g, i) => `${i + 1}. ${g.dest} → ${g.door} ×${g.items.length}`).join('\n')}\n\nThe tool switches doors by itself between destinations. These are REAL moves.`)) return;
     if (!resumed) frSet({ queue, stage: 'run', navTries: 0, order: groups.map(g => g.dest) });
     if (!frameMode()) {
       setStatus('Opening FLOW in the background…');
@@ -893,6 +904,7 @@
       const moved = g.items.filter(x => x.status === 'moved').length;
       if (allOrder.indexOf(want) + 1 < allOrder.length) setStatus(`${want} done (${moved}/${g.items.length} loaded) — moving to the next destination…`);
     }
+    if (!stopFlag && !/^Halted/.test((el('#tk-status') || {}).textContent || '') && !limit && await waitMoreReady()) return runFlow(0, false, true);
     GM_setValue(FR_KEY, null);
     if (frameMode() && !stopFlag) setTimeout(() => { const st = el('#tk-status'); if (st && !/^Halted/.test(st.textContent)) st.textContent += ' Background FLOW left open — close it (✕) and refresh this page before scanning by hand.'; }, 50);
     if (!stopFlag) { const m = queue.filter(q => q.status === 'moved').length; if (!/^Halted/.test(el('#tk-status').textContent)) setStatus(`FLOW done. Moved ${m}. See table / export log.`); }
@@ -904,7 +916,7 @@
     const todo = queue.filter(q => q.status === 'ready').slice(0, limit || undefined);
     if (!todo.length) { GM_setValue('tk_resume', null); return setStatus('Nothing ready to run.'); }
     if (!resumed && !confirm(`Trickle ${todo.length} container(s)? These are REAL moves.`)) return;
-    const noTrailer = {};
+    const noTrailer = {}; let haltedRun = false;
     for (let n = 0; n < todo.length; n++) {
       const q = todo[n];
       if (noTrailer[q.dest] >= 2) { q.status = 'failed'; q.note = `skipped: Trickle can't find a trailer for ${q.dest} (2 cases in a row). See leadership / use FLOW`; render(); continue; }
@@ -929,9 +941,10 @@
         const x = [...document.querySelectorAll('div,a,span,button')].find(e => e.textContent.trim() === '[X]' && !e.closest('#tk-wrap'));
         if (x) { x.click(); await waitFor(() => pageState() === 'ready', 4000); }
       }
-      if (res.halt) { setStatus('Halted for safety: ' + res.note); break; }
+      if (res.halt) { setStatus('Halted for safety: ' + res.note); haltedRun = true; break; }
       await sleep(1200);
     }
+    if (!stopFlag && !haltedRun && !limit && await waitMoreReady()) return run(0, true);
     GM_setValue('tk_resume', null);
     const m = queue.filter(q => q.status === 'moved').length;
     setStatus(`Done. Moved ${m}. See table / export log.`);
