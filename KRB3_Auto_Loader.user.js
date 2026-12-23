@@ -1,7 +1,8 @@
 // ==UserScript==
-// @name         KRB3 Auto Loader
+// @name         SDC Auto Sweeper
 // @namespace    krb3.trickle
-// @version      1.39.4
+// @author       sorianou
+// @version      1.41
 // @description  Drop a csX file or scrape Rodeo, verify each csX in Rodeo, look up the live SSP door, and trickle to the door UUID.
 // @match        https://sortcenter-menu-na.amazon.com/containerization/trickle*
 // @match        https://sortcenter-menu-na.amazon.com/containerization/flow*
@@ -30,7 +31,7 @@
   // Only one copy may run per page (prevents duplicate panels if two versions are installed)
   const ME = (typeof GM_info !== 'undefined' && GM_info.script.version) || '0';
   const W0 = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-  if (W0.__krb3AutoLoader) { console.warn('KRB3 Auto Loader: another copy (' + W0.__krb3AutoLoader + ') is already running here — this copy (' + ME + ') will not start. Delete the extra script in Tampermonkey.'); return; }
+  if (W0.__krb3AutoLoader) { console.warn('SDC Auto Sweeper: another copy (' + W0.__krb3AutoLoader + ') is already running here — this copy (' + ME + ') will not start. Delete the extra script in Tampermonkey.'); return; }
   W0.__krb3AutoLoader = ME;
   document.documentElement.setAttribute('data-krb3-autoloader', ME);
   if (location.host === 'track.relay.amazon.dev') { relayHelper(); return; }
@@ -45,7 +46,7 @@
         const left = (fr.queue || []).filter(q => q.status === 'ready').length;
         const b = document.createElement('div'); b.id = 'tk-navbar';
         b.style.cssText = 'position:fixed;top:8px;right:8px;z-index:2147483647;background:#232f3e;color:#fff;font:700 14px sans-serif;padding:10px 16px;border-radius:8px;box-shadow:0 4px 16px #0006';
-        b.textContent = `⠿ KRB3 Auto Loader — switching to the next door… (${left} left to load)`;
+        b.textContent = `⠿ SDC Auto Sweeper — switching to the next door… (${left} left to load)`;
         (document.body || document.documentElement).appendChild(b); };
       if (document.body) show(); else document.addEventListener('DOMContentLoaded', show);
       flowMenuNav();
@@ -69,16 +70,17 @@
         return;
       }
       if (n > 100) { clearInterval(t); GM_setValue('flow_run', null);
-        alert('KRB3 Auto Loader: could not find Leave Ctr / FLOW. Open FLOW yourself, then click Run all ready again.'); }
+        alert('SDC Auto Sweeper: could not find Leave Ctr / FLOW. Open FLOW yourself, then click Run all ready again.'); }
     }, 250);
   }
     W0.__krb3Main = true;
 
-  const SITE = 'KRB3';
+  // Site picked in the panel's SDC dropdown (default KRB3). Each site keeps its own door barcode list.
+  const SITE = (GM_getValue('site', 'KRB3') || 'KRB3').toUpperCase();
   const RODEO = 'https://rodeo-iad.amazon.com/' + SITE;
 
   // Door placard barcode UUIDs — verified by Uriel Soriano 2026-11-13 (OB Dock Door Data.xlsx).
-  const DOOR_UUID = {
+  const KRB3_DOORS = {
     DD202: 'fcbe2ba5-6095-e4df-8660-3cfa54015b66',
     DD203: '30be2ba5-9f89-ae5d-28d9-e07b3598dfab',
     DD204: '60be2ba6-2419-e912-6766-95f22cbafae8',
@@ -93,6 +95,8 @@
     DD213: '6ebe2bb1-471a-a61d-018d-85b73ecaeea7',
     DD214: '32be2bb1-7d86-239c-75fb-d7109710bd66',
   };
+  // KRB3 uses the built-in list; any other site uses the doors entered in "Manage doors" (saved per site)
+  const DOOR_UUID = Object.assign({}, SITE === 'KRB3' ? KRB3_DOORS : {}, GM_getValue('door_uuids_' + SITE, {}) || {});
 
 
   // ---------- shared helpers ----------
@@ -242,7 +246,7 @@
         <td>${r ? esc(r.sdt || r.cpt) : '-'}</td><td class="b">${x ? x.h.toFixed(1) + 'h' : '-'}</td><td>${r ? badge(r.s) : '-'}</td><td>${r ? esc(r.door) : '-'}</td>
         <td class="b">${d.ok ? '✓ VRID within 24h' : r ? '✗ next VRID &gt;24h out' : '✗ no VRID scheduled'}</td></tr>`; }).join('')}</tbody></table>`;
     const w = window.open('', '_blank'); if (!w) return alert('Pop-up blocked — allow pop-ups for this site.');
-    w.document.write(`<!doctype html><html><head><title>KRB3 VRID Compliance</title><style>
+    w.document.write(`<!doctype html><html><head><title>${SITE} VRID Compliance</title><style>
       body{font:12px Arial,sans-serif;margin:14px;color:#000} h1{font-size:18px;margin:0} .sub{color:#444;margin:3px 0 10px}
       h2{font-size:14px;color:#fff;padding:5px 8px;margin:14px 0 0;-webkit-print-color-adjust:exact;print-color-adjust:exact}
       .past{background:#a50e0e}.tod{background:#232f3e}.fut{background:#b06000}.da{background:#1a4d8f}
@@ -253,7 +257,7 @@
       .card b{font-size:22px;display:block} @media print{.np{display:none}}
     </style></head><body>
       <button class="np" onclick="print()" style="float:right;padding:6px 14px;font-weight:700">Print</button>
-      <h1>KRB3 VRID Compliance</h1>
+      <h1>${SITE} VRID Compliance</h1>
       <div class="sub">Generated ${esc(new Date().toLocaleString())} · SSP data ${((Date.now() - ssp.ts) / 60000).toFixed(0)} min old · ${rows.length} VRIDs, ${esc(range)}<br>
         Covers whatever date range SSP is set to — set SSP From/To to the past day through next 7 days and Show 100.<br>
         ${sspOld ? `<b style="color:#a50e0e">SSP tab is running an older copy of the tool (${esc(ssp.ver || 'unknown')}) — refresh the SSP tab, wait 30 seconds, then reopen this report. SDT and Carrier stay blank until then.</b><br>` : ''}
@@ -385,7 +389,7 @@
           const txt = cells.length ? cells.join(' | ') : (tr.textContent || '').replace(/\s+/g, ' ');
           const win = txt.match(/Scheduled[\s_]*Departure[\s_]*Window:?\s*(\d{2}-[A-Za-z]{3}-\d{2}\s+\d{2}:\d{2})/i);
           if (win && !/->/.test(txt)) { windowStart = win[1]; return; }
-          const m = txt.match(/KRB3\s*-(?:>|&gt;)\s*([A-Z0-9]{4})(?![A-Z0-9])/);
+          const m = txt.match(new RegExp(SITE + '\\s*-(?:>|&gt;)\\s*([A-Z0-9]{4})(?![A-Z0-9])'));
           if (!m) return;
           const door = (txt.match(/(?:^|[^A-Z0-9])(DD\d{3}|PS\d{3,4})(?![0-9])/) || [])[1] || '-';
           const stSrc = iSt >= 0 && cells[iSt] ? cells[iSt] : txt;   // read the Status column itself when we can
@@ -650,7 +654,7 @@
         const at = [...new Set(((GM_getValue('ssp_doors', null) || { rows: [] }).rows).filter(x => x.door === it.door && isLoading(x.status)).map(x => x.dest))];
         q.wp = r ? r.wp || '' : 'not in Rodeo';
         q.dest = at[0] || (r && r.dest) || it.dest || '';
-        if (!r && !isFlow()) q.note = 'not in KRB3 Rodeo — Trickle rejects these (wrong barcode / wrong FC). Use the FLOW page for these — skip';
+        if (!r && !isFlow()) q.note = `not in ${SITE} Rodeo — Trickle rejects these (wrong barcode / wrong FC). Use the FLOW page for these — skip`;
         else if (r && /^Loaded$/i.test(r.wp)) q.note = 'already Loaded — skip';
         else if (!DOOR_UUID[it.door]) q.note = `${it.door} has no trusted UUID`;
         else if (!q.dest) q.note = `(Override) ${it.door} isn't loading anything on SSP and Rodeo has no destination — can't set a destination`;
@@ -788,14 +792,16 @@
     if (frameMode() && frameDoc()) return true;
     if (GM_getValue('flow_frame_off', false)) return false;
     const box = document.createElement('div'); box.id = 'tk-ffbox';
+    const pr = (document.getElementById('tk-wrap') || document.body).getBoundingClientRect();
+    const fw = Math.max(380, Math.round((pr.left > 200 ? pr.left : innerWidth * 0.4) - 24)), fh = Math.max(260, Math.round(innerHeight * 0.42));
     box.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99998;background:#232f3e;border-radius:6px;padding:3px;box-shadow:0 4px 16px #0005';
     box.innerHTML = '<div style="color:#fff;font:700 11px sans-serif;padding:2px 4px;display:flex;justify-content:space-between;gap:8px"><span>FLOW (running in the background)</span><span><button id="tk-ffmin" style="font-size:10px">hide</button> <button id="tk-ffx" style="font-size:10px" title="Close the background FLOW">✕</button></span></div>';
     const f = document.createElement('iframe');
     f.src = location.origin + '/containerization/flow';
-    f.style.cssText = 'display:block;width:520px;height:300px;border:0;background:#fff';
+    f.style.cssText = `display:block;width:${fw}px;height:${fh}px;border:0;background:#fff`;
     box.appendChild(f); document.body.appendChild(box);
     flowFrame = f;
-    box.querySelector('#tk-ffmin').onclick = () => { const h = f.style.height !== '1px'; f.style.height = h ? '1px' : '300px'; f.style.width = h ? '1px' : '520px'; box.querySelector('#tk-ffmin').textContent = h ? 'show' : 'hide'; };
+    box.querySelector('#tk-ffmin').onclick = () => { const h = f.style.height !== '1px'; f.style.height = h ? '1px' : fh + 'px'; f.style.width = h ? '1px' : fw + 'px'; box.querySelector('#tk-ffmin').textContent = h ? 'show' : 'hide'; };
     box.querySelector('#tk-ffx').onclick = () => { stopFlag = true; flowFrame = null; box.remove(); setStatus('Background FLOW closed. Refresh this page before scanning by hand.'); };
     const ok = await waitFor(() => { const d = frameDoc(); return d && d.readyState === 'complete' && d.body && /containerization/.test(d.location.pathname) ? 1 : null; }, 20000);
     if (!ok) { flowFrame = null; box.remove(); return false; }
@@ -987,8 +993,8 @@
   <div id="tk-wrap" style="position:fixed;top:8px;right:8px;width:900px;height:88vh;box-sizing:border-box;min-width:480px;min-height:120px;resize:both;overflow:auto;z-index:99999;
        background:#fff;border:2px solid #232f3e;border-radius:8px;font:13px sans-serif;box-shadow:0 4px 16px #0005">
     <div id="tk-hdr" title="Drag to move · drag any edge or corner to resize · double-click to reset" style="position:sticky;top:0;z-index:3;background:#232f3e;color:#fff;padding:6px 10px;display:flex;justify-content:space-between;align-items:center;cursor:move;user-select:none">
-      <b style="font-size:14px">⠿ KRB3 Auto Loader <span style="font-weight:400;font-size:11px;opacity:.75">v${(typeof GM_info !== 'undefined' && GM_info.script.version) || ''}</span> <span id="tk-mode" style="display:none;font-size:11px;background:#fff3b0;color:#232f3e;border-radius:3px;padding:0 5px"></span></b>
-      <span><button id="tk-vrid" title="VRID compliance: past not completed, today, future already started" style="font-weight:700;display:none">📋 VRID compliance</button> <button id="tk-ref" style="display:none">Refresh Rodeo</button> <button id="tk-upd" title="Check GitHub for a newer version of this tool (right-click to change the update link)" style="font-weight:700">⟳ Check for update</button>
+      <b style="font-size:14px">⠿ SDC Auto Sweeper <span style="font-weight:400;font-size:9px;opacity:.7">by sorianou</span> <span id="tk-mode" style="display:none;font-size:11px;background:#fff3b0;color:#232f3e;border-radius:3px;padding:0 5px"></span></b>
+      <span><button id="tk-vrid" title="VRID compliance: past not completed, today, future already started" style="font-weight:700;display:none">📋 VRID compliance</button> <button id="tk-ref" style="display:none">Refresh Rodeo</button> <span style="font-weight:400;font-size:11px;opacity:.75;margin-right:4px">v${(typeof GM_info !== 'undefined' && GM_info.script.version) || ''}</span><button id="tk-upd" title="Check GitHub for a newer version of this tool (right-click to change the update link)" style="font-weight:700">⟳ Check for update</button>
         <button id="tk-zo" title="Smaller text">A−</button><button id="tk-zi" title="Bigger text">A+</button>
         <button id="tk-min" title="Collapse">–</button></span></div>
     <div id="tk-body" style="padding:8px">
@@ -998,7 +1004,7 @@
         <input id="tk-find" placeholder="csX… (Enter to look up in Rodeo)" style="flex:1;font-family:monospace;padding:3px">
         <button id="tk-find-go">Search</button><button id="tk-find-x">✕</button></div>
       <div id="tk-find-out" style="margin-bottom:8px"></div>
-      <div style="font-weight:700;font-size:14px;margin-bottom:4px">Loading trailers × Rodeo PickingPicked</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px"><span style="font-weight:700;font-size:14px">Loading trailers × Rodeo PickingPicked</span><span id="tk-sitebox" style="font-size:12px"><b>SDC:</b> <select id="tk-site" title="Pick which SDC this tool runs for" style="font-weight:700;padding:2px 4px"></select> <button id="tk-doors" title="Enter this site's dock door placard barcodes (UUIDs)" style="font-size:11px">🚪 Manage doors</button></span><button id="tk-dwell3" title="Print a pick list of every Rodeo PickingPicked csX with a CPT before today, all destinations" style="display:none;font-weight:700;background:#e8f0fe;border:1px solid #1a4d8f;padding:4px 10px">🖨 Past Dwells</button></div>
       <div id="sp-s" style="color:#333;margin-bottom:4px"></div>
       <table style="width:100%;border-collapse:collapse" border="1" cellpadding="4">
         <thead style="background:#f1f3f4"><tr>
@@ -1011,8 +1017,7 @@
       <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:6px">
         <span id="tk-dw-info" style="color:#555"></span>
         <span id="tk-qgroups" style="display:flex;flex-direction:column;gap:4px"></span>
-        <button id="tk-dwell3" title="Every Rodeo PickingPicked csX with a CPT before today, all destinations" style="font-weight:700;background:#e8f0fe;border:1px solid #1a4d8f;padding:4px 10px">🖨 All Past Dwells</button>
-        <button id="tk-dwell" title="PickingPicked csX with a CPT before today, for destinations with a loading trailer" style="font-weight:700;background:#fde0dc;border:1px solid #a50e0e;padding:4px 10px">🖨 Past CPTs</button></div>
+        <button id="tk-dwell" title="PickingPicked csX with a CPT before today, for destinations with a loading trailer" style="display:none;font-weight:700;background:#fde0dc;border:1px solid #a50e0e;padding:4px 10px">🖨 Past CPTs</button></div>
       <details style="margin-top:8px"><summary style="cursor:pointer;font-weight:700">Load from file / paste / Rodeo scrape</summary>
         <div id="tk-drop" style="border:2px dashed #999;padding:10px;text-align:center;margin:6px 0">
           Drop a .txt / .csv with csX IDs (optional dest per line, e.g. <code>csXA4GjXNV7 - SCK6</code>)<br>
@@ -1095,8 +1100,9 @@
   const isSel = (key, r, cpt) => { const m = selOvr[key]; return m && m.has(r.csx) ? m.get(r.csx) : false; };  // nothing checked until the user checks it
   const setSel = (key, csx, v) => { (selOvr[key] = selOvr[key] || new Map()).set(csx, v); };
   let listSort = GM_getValue('tk_listSort', 'hi');   // hi = highest dwell first, lo = lowest first, grp = grouped by CPT
-  function detail(list, key, cpt) {
-    if (!list.length) return '<i style="color:#888">No PickingPicked csX for this destination.</i>';
+  function detail(list, key, cpt, xd) {
+    xd = xd || [];
+    if (!list.length && !xd.length) return '<i style="color:#888">No PickingPicked or Crossdock csX for this destination.</i>';
     const cur = list.filter(r => r.cpt === cpt).sort((a, b) => dwellMin(b.dwell) - dwellMin(a.dwell));
     const byCpt = (a, b) => (a.cpt || '').localeCompare(b.cpt || '') || dwellMin(b.dwell) - dwellMin(a.dwell);
     const past = list.filter(r => r.cpt !== cpt && isPastCpt(r.cpt)).sort(byCpt);
@@ -1116,9 +1122,19 @@
         <td style="text-align:center"><input type="checkbox" class="sp-one" data-k="${esc(key)}" data-c="${esc(r.csx)}" ${isSel(key, r, cpt) ? 'checked' : ''}></td>
         <td title="Rodeo dwell: ${esc((r.dwell || '').replace(/^\d+m\|/, ''))}">${dwellBadge(r.dwell)}</td><td>${esc(r.status)}</td></tr>`;
     };
-    return `<button class="sp-copy" data-ids="${esc(sorted.map(r => r.csx).join('\n'))}">Copy ${sorted.length} csX</button>
+    const xdRow = r => `<tr class="sp-dr" style="background:#efe0f7" data-s="${esc((r.csx + ' ' + r.outer + ' ' + r.wp + ' ' + r.pp + ' ' + r.status + ' ' + r.cpt + ' crossdock').toLowerCase())}">
+        <td style="font-family:monospace">${esc(r.csx)}</td>
+        <td style="color:#6a1b9a;font-weight:700">Crossdock${r.cpt ? ' <small style="font-weight:400">' + esc(r.cpt.replace(/^\d{4}-/, '')) + '</small>' : ''}</td>
+        <td>${esc(r.wp || 'Crossdock')}</td>
+        <td>${esc(r.pp)}</td><td style="font-family:monospace">${esc(r.outer)}</td><td>${esc(r.outerType)}</td>
+        <td style="text-align:center"><input type="checkbox" class="sp-one" data-k="${esc(key)}" data-c="${esc(r.csx)}" ${isSel(key, r, cpt) ? 'checked' : ''}></td>
+        <td title="Rodeo dwell: ${esc((r.dwell || '').replace(/^\d+m\|/, ''))}">${dwellBadge(r.dwell)}</td><td>${esc(r.status)}</td></tr>`;
+    const xdSorted = xd.slice().sort((a, b) => dwellMin(b.dwell) - dwellMin(a.dwell));
+    const everything = sorted.concat(xdSorted);
+    return `<button class="sp-copy" data-ids="${esc(everything.map(r => r.csx).join('\n'))}">Copy ${everything.length} csX</button>
       <button class="sp-cur" data-k="${esc(key)}" ${cur.length ? '' : 'disabled'} title="Check every csX on this trailer's CPT">Check ${cur.length} this-CPT</button>
       <button class="sp-past" data-k="${esc(key)}" ${past.length ? '' : 'disabled'} title="Check every csX from past CPTs">Check ${past.length} past-CPT</button>
+      ${xd.length ? `<button class="sp-xd" data-k="${esc(key)}" title="Check every Crossdock csX for this destination" style="background:#efe0f7;border:1px solid #6a1b9a">Check ${xd.length} Crossdock</button>` : ''}
       <button class="sp-print" data-d="${esc(key.split('|')[0])}" ${pastN ? '' : 'disabled'} title="Print this destination's csX with a CPT before today" style="font-weight:700;background:#fde0dc;border:1px solid #a50e0e">🖨 ${esc(key.split('|')[0])} past CPTs (${pastN})</button>
       <button class="sp-print2" data-d="${esc(key.split('|')[0])}" ${curOver ? '' : 'disabled'} title="Print this destination's current csX (any CPT from today on) with Rodeo dwell 1 hour or more" style="font-weight:700;background:#fff3b0;border:1px solid #7a5c00">🖨 current CPT &gt;1h (${curOver})</button>
       <select class="sp-sort" title="Sort this list" style="margin-left:8px">
@@ -1128,11 +1144,11 @@
       </select>
       <input class="sp-filter" data-k="${esc(key)}" value="${esc(rowFilter[key] || '')}" placeholder="Filter (csX, outer, pool, CPT, 'past'…)" style="width:240px;margin-left:8px;font-family:monospace">
       <span class="sp-fcount" style="color:#555;margin-left:6px"></span>
-      <div style="margin-top:3px;color:#555">${cur.length} on this CPT · <span style="color:#6a1b9a;font-weight:600">${past.length} on past CPTs</span> (purple, before today)${later.length ? ` · <span style="color:#555">${later.length} on another current CPT</span> (grey)` : ''}</div>
+      <div style="margin-top:3px;color:#555">${cur.length} on this CPT · <span style="color:#6a1b9a;font-weight:600">${past.length} on past CPTs</span> (purple, before today)${later.length ? ` · <span style="color:#555">${later.length} on another current CPT</span> (grey)` : ''}${xd.length ? ` · <span style="color:#6a1b9a;font-weight:700">${xd.length} Crossdock</span> (lavender, at the bottom)` : ''}</div>
       <table style="width:100%;border-collapse:collapse;margin-top:4px;font-size:12px" border="1" cellpadding="3">
       <thead style="background:#fafafa"><tr><th>csX</th><th>CPT</th><th>Work pool</th><th>Process path</th><th>Outer</th><th>Outer type</th>
-        <th title="Select / clear all shown"><input type="checkbox" class="sp-all" data-k="${esc(key)}" ${sorted.every(r => isSel(key, r, cpt)) ? 'checked' : ''}></th><th title="Rodeo dwell time">Dwell</th><th>Status</th></tr></thead>
-      <tbody>${sorted.map(row).join('')}</tbody></table>`;
+        <th title="Select / clear all shown"><input type="checkbox" class="sp-all" data-k="${esc(key)}" ${everything.every(r => isSel(key, r, cpt)) ? 'checked' : ''}></th><th title="Rodeo dwell time">Dwell</th><th>Status</th></tr></thead>
+      <tbody>${sorted.map(row).join('')}${xdSorted.map(xdRow).join('')}</tbody></table>`;
   }
   function renderBoard() {
     if (document.activeElement && document.activeElement.classList.contains('sp-filter')) return; // don't wipe while typing
@@ -1150,6 +1166,7 @@
     el('#sp-r').innerHTML = rows.map((l, i) => {
       const cpt = normCpt(l.cpt), key = l.dest + '|' + l.door;
       const all = picked.filter(p => p.dest === l.dest);
+      const xd = xdock.filter(p => p.dest === l.dest && !all.some(a => a.csx === p.csx));
       const atCpt = all.filter(p => p.cpt === cpt);
       const atDest = atCpt.filter(p => /AtDestination/.test(p.wp)).length;
       const inTr = atCpt.filter(p => /InTransit/.test(p.wp)).length;
@@ -1157,23 +1174,23 @@
       const units = atCpt.reduce((t, p) => t + (+p.qty || 0), 0);
       const hasUuid = !!DOOR_UUID[l.door];
       const isOpen = openRows.has(key);
-      const nSel = all.filter(p => isSel(key, p, cpt)).length;
+      const nSel = all.concat(xd).filter(p => isSel(key, p, cpt)).length;
       const nPast = all.filter(p => p.cpt !== cpt && isPastCpt(p.cpt)).length;
       const nLater = all.length - atCpt.length - nPast;
       const cptMs = cpt ? Date.parse(cpt.replace(' ', 'T')) : NaN;
       const farOut = !isNaN(cptMs) && cptMs - Date.now() > 24 * 3600000;   // loading a VRID whose CPT is >24h away
-      return `<tr style="${farOut ? 'background:#fde0dc;outline:2px solid #a50e0e' : atCpt.length ? 'background:#fef7e0' : nPast ? 'background:#f3e8fd' : 'background:#d4f5d4'}" title="${farOut ? 'Loading a VRID whose CPT is more than 24 hours away' : !atCpt.length && !nPast ? 'All loaded: no PickingPicked csX left for this destination' : ''}">
+      return `<tr style="${farOut ? 'background:#fde0dc;outline:2px solid #a50e0e' : atCpt.length ? 'background:#fef7e0' : nPast || xd.length ? 'background:#f3e8fd' : 'background:#d4f5d4'}" title="${farOut ? 'Loading a VRID whose CPT is more than 24 hours away' : !atCpt.length && !nPast && !xd.length ? 'All loaded: no PickingPicked csX left for this destination' : ''}">
         <td><button class="sp-x" data-k="${esc(key)}">${isOpen ? '▾' : '▸'}</button></td>
-        <td><b>${esc(l.dest)}</b>${!atCpt.length && !nPast ? '<br><span style="color:#146c2e;font-weight:700;font-size:11px">✓ all loaded</span>' : ''}</td>
+        <td><b>${esc(l.dest)}</b>${!atCpt.length && !nPast && !xd.length ? '<br><span style="color:#146c2e;font-weight:700;font-size:11px">✓ all loaded</span>' : ''}</td>
         <td style="color:${hasUuid ? '#188038' : '#d93025'};font-weight:600" title="${hasUuid ? 'door UUID known' : 'no trusted UUID — cannot trickle'}">${esc(l.door)}</td>
         <td style="font-family:monospace" title="Trailer: ${esc(l.trailer || '-')}">${esc(l.vrid || '-')}${farOut ? '<br><b style="color:#a50e0e;font-size:11px">⚠ CPT &gt;24h out</b>' : ''}</td><td>${esc(l.cpt)}</td><td>${esc(l.since)}</td>
         <td style="text-align:center;font-weight:700;font-size:14px">${atCpt.length}</td>
-        <td style="text-align:center">${all.length}${nPast ? `<br><small style="color:#6a1b9a">${nPast} past CPT</small>` : ''}${all.length - nPast ? `<br><small style="color:#7a5c00">${all.length - nPast} current CPT</small>` : ''}</td>
+        <td style="text-align:center">${all.length}${nPast ? `<br><small style="color:#6a1b9a">${nPast} past CPT</small>` : ''}${all.length - nPast ? `<br><small style="color:#7a5c00">${all.length - nPast} current CPT</small>` : ''}${xd.length ? `<br><small style="color:#6a1b9a;font-weight:700">+${xd.length} Crossdock</small>` : ''}</td>
         <td style="text-align:center">${atDest} / ${inTr} / ${atCpt.length - atDest - inTr}</td>
         <td style="${oldest > 1440 ? 'color:#d93025;font-weight:600' : ''}">${oldest ? fmtMin(oldest) : '-'}</td>
         <td style="text-align:right">${units || '-'}</td>
         <td><button class="sp-q" data-i="${i}" ${nSel && hasUuid ? '' : 'disabled'} title="Verify the checked csX (any CPT) and add them to the queue below">Queue ${nSel}</button></td></tr>
-        ${isOpen ? `<tr><td></td><td colspan="11">${detail(all, key, cpt)}</td></tr>` : ''}`;
+        ${isOpen ? `<tr><td></td><td colspan="11">${detail(all, key, cpt, xd)}</td></tr>` : ''}`;
     }).join('') || '<tr><td colspan="12" style="text-align:center;color:#888;padding:10px">No trailers Loading In Progress</td></tr>';
     el('#sp-r').querySelectorAll('button.sp-x').forEach(b => b.onclick = () => { const k = b.dataset.k; openRows.has(k) ? openRows.delete(k) : openRows.add(k); renderBoard(); });
     const applyFilter = inp => {
@@ -1198,6 +1215,10 @@
       b.parentElement.querySelectorAll('tr.sp-dr').forEach(tr => { if (/ current$/.test(tr.dataset.s)) setSel(b.dataset.k, tr.querySelector('input.sp-one').dataset.c, true); });
       renderBoard();
     });
+    el('#sp-r').querySelectorAll('button.sp-xd').forEach(b => b.onclick = () => {
+      b.parentElement.querySelectorAll('tr.sp-dr').forEach(tr => { if (/ crossdock$/.test(tr.dataset.s)) setSel(b.dataset.k, tr.querySelector('input.sp-one').dataset.c, true); });
+      renderBoard();
+    });
     el('#sp-r').querySelectorAll('button.sp-past').forEach(b => b.onclick = () => {
       b.parentElement.querySelectorAll('tr.sp-dr').forEach(tr => { if (/ past$/.test(tr.dataset.s)) setSel(b.dataset.k, tr.querySelector('input.sp-one').dataset.c, true); });
       renderBoard();
@@ -1206,7 +1227,7 @@
     el('#sp-r').querySelectorAll('button.sp-q').forEach(b => b.onclick = () => {
       const l = rows[+b.dataset.i], cpt = normCpt(l.cpt);
       const key = l.dest + '|' + l.door;
-      const items = picked.filter(p => p.dest === l.dest && isSel(key, p, cpt));
+      const items = picked.concat(xdock.filter(x => !picked.some(p => p.csx === x.csx))).filter(p => p.dest === l.dest && isSel(key, p, cpt));
       if (!items.length) return setStatus('No csX checked for this trailer.');
       stopFlag = false;
       setStatus(`Verifying ${items.length} csX for ${l.dest} ${l.door} ${l.cpt}…`);
@@ -1373,7 +1394,7 @@
       label.d:hover{background:#f6f6f6} label.d .c{color:#555;font-weight:700}
       button{font-size:14px;padding:6px 14px;margin-right:6px} #go{font-weight:700;background:#fef7e0;border:1px solid #b06000}
     </style></head><body>
-      <h1>KRB3 Dwell Pick List${onlyDest ? ' — ' + esc(onlyDest) : ''}: choose what to pull</h1>
+      <h1>${SITE} Dwell Pick List${onlyDest ? ' — ' + esc(onlyDest) : ''}: choose what to pull</h1>
       <div class="sub">${mode === 'current' ? 'Current CPTs (today + future), dwell 1h+' : mode === 'all' ? 'All past PickingPicked dwells (CPT before today), all destinations' : 'Past CPTs (before today)'} · ${rows.length} csX total</div>
       <h3>CPT hour <button class="sm" data-g="hr" data-v="1">All</button><button class="sm" data-g="hr" data-v="0">None</button></h3>
       ${hk.map(h => `<label class="h"><input type="checkbox" class="hr" value="${esc(h)}" checked><b>${esc(h)}</b>
@@ -1454,7 +1475,7 @@
     };
     const missing = rows.filter(r => !r.bin).length;
     w.document.open();
-    w.document.write(`<!doctype html><html><head><title>KRB3 Dwell Pick List</title><style>
+    w.document.write(`<!doctype html><html><head><title>${SITE} Dwell Pick List</title><style>
       @page{size:letter portrait;margin:0.3in}
       *{box-sizing:border-box}
       body{font:10px Arial,sans-serif;margin:12px auto;color:#000;max-width:7.9in}
@@ -1484,7 +1505,7 @@
           <option value="vnd">VNA bin: descending</option>
         </select>
         <button onclick="print()" style="font-size:12px;padding:4px 10px;font-weight:700">Print</button></div>
-      <h1>KRB3 Dwell Pick List${onlyDest ? ' — ' + esc(onlyDest) : ''} — ${mode === 'current' ? 'CURRENT CPTs (today and future), Rodeo dwell 1 hour or more' : mode === 'all' ? 'ALL PAST DWELLS — every PickingPicked csX with a CPT before today' : 'PAST CPTs (before today)'}</h1>
+      <h1>${SITE} Dwell Pick List${onlyDest ? ' — ' + esc(onlyDest) : ''} — ${mode === 'current' ? 'CURRENT CPTs (today and future), Rodeo dwell 1 hour or more' : mode === 'all' ? 'ALL PAST DWELLS — every PickingPicked csX with a CPT before today' : 'PAST CPTs (before today)'}</h1>
       <div class="sub">Generated ${esc(now)} · ${rows.length} csX across ${dests.length} destinations with a trailer Loading In Progress (${dests.map(esc).join(', ')}) · <b>${esc(hrsLabel)}</b> · <span id="mode"></span>
         ${picked.capped ? '<br><span class="warn">Rodeo page limit reached — list may be incomplete.</span>' : ''}
         ${authErr ? `<br><span class="warn">${esc(authErr)} — open FC Research in a tab, sign in, and print again.</span>` : missing ? `<br>${missing} csX had no bin in FC Research container history.` : ''}</div>
@@ -1520,10 +1541,10 @@
   }
   const dwInfo = () => {
     const n = dwellRows('past').length, n2 = dwellRows('current').length;
-    el('#tk-dw-info').textContent = 'Dwell lists:';
+    el('#tk-dw-info').textContent = '';
     el('#tk-dwell').textContent = `🖨 Past CPTs (${n})`;
     renderQGroups();
-    el('#tk-dwell3').textContent = `🖨 All Past Dwells (${dwellRows('all').length})`;
+    el('#tk-dwell3').textContent = `🖨 Past Dwells (${dwellRows('all').length})`;
   };
   el('#tk-dwell').onclick = () => printDwell(null, el('#tk-dwell'), 'past');
   // csX on each loading trailer's own (current) CPT with Rodeo dwell >= minMin minutes, paired with that trailer's door
@@ -1606,7 +1627,7 @@
       mk(xdockItems(-1).length, 'Queue all', -1, '#efe0f7', '#6a1b9a', '#000'));
     const ds = [...new Set(xdockItems(-1).map(i => i.dest))];
     const d = document.createElement('span'); d.style.cssText = 'font-size:11px;color:#555';
-    d.textContent = ds.length ? ds.join(' · ') : `${xdock.length} Crossdock csX in Rodeo, none for loading trailers`; row.append(d);
+    d.textContent = ds.length ? ds.join(' · ') : '0 Crossdock loading'; row.append(d);
     return row;
   }
   // ---------- Update check (GitHub) ----------
@@ -1636,6 +1657,50 @@
     if (u !== null) { GM_setValue('upd_url', u.trim()); updRemote = null; checkUpdate(false); } };
   setTimeout(() => checkUpdate(false), 4000); setInterval(() => checkUpdate(false), 30 * 60000);
   el('#tk-dwell3').onclick = () => printDwell(null, el('#tk-dwell3'), 'all');
+  // ---------- SDC site picker ----------
+  (() => {
+    const sel = el('#tk-site'); if (!sel) return;
+    const sites = [...new Set(['KRB3'].concat(GM_getValue('sites', []) || []).concat([SITE]))];
+    sel.innerHTML = sites.map(x => `<option value="${x}" ${x === SITE ? 'selected' : ''}>${x}${x !== 'KRB3' && !Object.keys(GM_getValue('door_uuids_' + x, {}) || {}).length ? ' (no doors yet)' : ''}</option>`).join('')
+      + '<option value="__add">➕ Add site…</option>' + (SITE !== 'KRB3' ? `<option value="__del">🗑 Remove ${SITE}</option>` : '');
+    sel.onchange = () => {
+      let v = sel.value;
+      if (v === '__add') {
+        const code = (prompt('Site code to add (e.g. KRB4, KRB7, HGR5):', '') || '').trim().toUpperCase();
+        if (!/^[A-Z]{3}\d$/.test(code)) { if (code) alert('Site codes look like 3 letters + 1 number, e.g. KRB4.'); sel.value = SITE; return; }
+        GM_setValue('sites', [...new Set((GM_getValue('sites', []) || []).concat(code))]); v = code;
+      }
+      if (v === '__del') {
+        if (!confirm(`Remove ${SITE} from the list? Its saved door barcodes are kept in case you add it back.`)) { sel.value = SITE; return; }
+        GM_setValue('sites', (GM_getValue('sites', []) || []).filter(x => x !== SITE)); v = 'KRB3';
+      }
+      if (v === SITE) return;
+      if (queue.some(q => q.status === 'ready') && !confirm(`Switching to ${v} clears the current queue. Continue?`)) { sel.value = SITE; return; }
+      GM_setValue('site', v); GM_setValue('ssp_doors', null); GM_setValue('tk_resume', null); GM_setValue('flow_run', null);
+      location.reload();
+    };
+    el('#tk-doors').onclick = () => {
+      const cur = Object.assign({}, SITE === 'KRB3' ? KRB3_DOORS : {}, GM_getValue('door_uuids_' + SITE, {}) || {});
+      const box = document.createElement('div');
+      box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#0007;display:flex;align-items:center;justify-content:center';
+      box.innerHTML = `<div style="background:#fff;border-radius:8px;padding:14px;width:560px;font:13px sans-serif;color:#000">
+        <b style="font-size:15px">${SITE} dock door barcodes</b>
+        <div style="color:#555;margin:4px 0 8px">One door per line: <code>DD201 = placard UUID</code>. Scan or copy each door placard's barcode.${SITE === 'KRB3' ? ' KRB3 doors are built in; lines here add to or replace them.' : ''}</div>
+        <textarea id="tk-dtxt" rows="14" style="width:100%;font-family:monospace;font-size:12px">${Object.entries(cur).sort().map(([d, u]) => d + ' = ' + u).join('\n')}</textarea>
+        <div style="text-align:right;margin-top:8px"><span id="tk-dmsg" style="color:#a50e0e;margin-right:8px"></span><button id="tk-dcancel">Cancel</button> <button id="tk-dsave" style="font-weight:700">Save &amp; reload</button></div></div>`;
+      document.body.appendChild(box);
+      box.querySelector('#tk-dcancel').onclick = () => box.remove();
+      box.querySelector('#tk-dsave').onclick = () => {
+        const out = {}, bad = [];
+        box.querySelector('#tk-dtxt').value.split(/\r?\n/).forEach(l => { const t = l.trim(); if (!t) return;
+          const m = t.match(/^(DD\d{3})\s*[=:,\t ]\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+          if (m) out[m[1].toUpperCase()] = m[2].toLowerCase(); else bad.push(t); });
+        if (bad.length) { box.querySelector('#tk-dmsg').textContent = 'Could not read: ' + bad.slice(0, 2).join(' | '); return; }
+        const extra = {}; Object.entries(out).forEach(([d, u]) => { if (!(SITE === 'KRB3' && KRB3_DOORS[d] === u)) extra[d] = u; });
+        GM_setValue('door_uuids_' + SITE, extra); location.reload();
+      };
+    };
+  })();
 
   setInterval(dwInfo, 15000); setTimeout(dwInfo, 1500);
   if (isFlow() && frGet() && ['nav', 'door', 'run'].includes(frGet().stage) && frGet().stage !== 'run') resumeFlow();
@@ -1655,10 +1720,11 @@
   setInterval(renderBoard, 15000);
   // ---------- Move (drag header) / resize (drag any edge or corner); remembered between page loads ----------
   const wrap = el('#tk-wrap');
-  const DEF = { left: null, top: 16, width: Math.round(innerWidth * 0.66), height: Math.round(innerHeight * 0.86), zoom: 1 };
+  // Default: panel on the right ~60% of the window, full height, leaving the left side free for FLOW (page + background FLOW box)
+  const DEF = { left: null, top: 12, width: Math.round(innerWidth * 0.60), height: Math.round(innerHeight - 24), zoom: 1 };
   let saved = GM_getValue('tk_layout', {});
-  if (saved.v !== 2) saved = {};                       // start once at the new default size
-  let lay = Object.assign({}, DEF, saved, { v: 2 });
+  // Always open at the default size/position; only the text size (A−/A+) is remembered between page loads
+  let lay = Object.assign({}, DEF, { zoom: typeof saved.zoom === 'number' ? saved.zoom : 1, v: 3 });
   if (typeof lay.zoom !== 'number') lay.zoom = 1;
   let collapsed = false;
   const MINW = 420, MINH = 120;
