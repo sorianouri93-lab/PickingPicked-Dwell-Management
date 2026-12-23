@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KRB3 Auto Loader
 // @namespace    krb3.trickle
-// @version      1.36.5
+// @version      1.39.3
 // @description  Drop a csX file or scrape Rodeo, verify each csX in Rodeo, look up the live SSP door, and trickle to the door UUID.
 // @match        https://sortcenter-menu-na.amazon.com/containerization/trickle*
 // @match        https://sortcenter-menu-na.amazon.com/containerization/flow*
@@ -38,7 +38,40 @@
   function MAIN() {
     if (window.top !== window.self) return;                                   // frames: never draw a panel
     if (document.getElementById('tk-wrap') || W0.__krb3Main) return;          // already drawn on this page
-    if (location.host === 'sortcenter-menu-na.amazon.com' && !/\/(trickle|flow)/i.test(location.pathname)) return;   // menu page: no panel
+    if (location.host === 'sortcenter-menu-na.amazon.com' && !/\/(trickle|flow)/i.test(location.pathname)) {   // menu page: no panel
+    const fr = GM_getValue('flow_run', null);
+    if (fr && fr.stage === 'nav' && fr.ver === ME && Date.now() - fr.ts < 4 * 60000) {   // finishing a FLOW door switch
+      const show = () => { if (document.getElementById('tk-navbar')) return;
+        const left = (fr.queue || []).filter(q => q.status === 'ready').length;
+        const b = document.createElement('div'); b.id = 'tk-navbar';
+        b.style.cssText = 'position:fixed;top:8px;right:8px;z-index:2147483647;background:#232f3e;color:#fff;font:700 14px sans-serif;padding:10px 16px;border-radius:8px;box-shadow:0 4px 16px #0006';
+        b.textContent = `⠿ KRB3 Auto Loader — switching to the next door… (${left} left to load)`;
+        (document.body || document.documentElement).appendChild(b); };
+      if (document.body) show(); else document.addEventListener('DOMContentLoaded', show);
+      flowMenuNav();
+    }
+    return;
+  }
+  // FLOW door switch, menu part (technique from SDC Sweeper by @lamicbis, HGR5): click Leave Ctr if shown, then the FLOW tile (#cell21).
+  function flowMenuNav(onDone) {
+    const vis = e => !!e && e.isConnected && !e.disabled && e.getClientRects().length > 0;
+    let n = 0, leftAt = 0;
+    const t = setInterval(() => {
+      n++;
+      const r = GM_getValue('flow_run', null);
+      if (!r || r.stage !== 'nav') { clearInterval(t); return; }
+      const leave = document.querySelector('#clear_ctr_button');
+      if (vis(leave) && /leave\s*ctr/i.test(String(leave.value || leave.textContent || '')) && Date.now() - leftAt > 4000) { leftAt = Date.now(); leave.click(); return; }
+      const fl = document.querySelector('#cell21');
+      if (vis(fl) && /^FLOW$/i.test(fl.textContent.trim())) {
+        clearInterval(t); GM_setValue('flow_run', { ...r, stage: 'door', ts: Date.now() }); fl.click();
+        if (onDone) setTimeout(onDone, 3000);   // same page (no reload): resume here
+        return;
+      }
+      if (n > 100) { clearInterval(t); GM_setValue('flow_run', null);
+        alert('KRB3 Auto Loader: could not find Leave Ctr / FLOW. Open FLOW yourself, then click Run all ready again.'); }
+    }, 250);
+  }
     W0.__krb3Main = true;
 
   const SITE = 'KRB3';
@@ -355,7 +388,8 @@
           const m = txt.match(/KRB3\s*-(?:>|&gt;)\s*([A-Z0-9]{4})(?![A-Z0-9])/);
           if (!m) return;
           const door = (txt.match(/(?:^|[^A-Z0-9])(DD\d{3}|PS\d{3,4})(?![0-9])/) || [])[1] || '-';
-          const status = (txt.match(/(SSP_DM_)?[A-Za-z_ ]*?(Loading[\s_]*In[\s_]*Progress|Finished[\s_]*Loading|SCHEDULED|Scheduled|Cancelled|Departed|Completed)/) || [''])[0];
+          const stSrc = iSt >= 0 && cells[iSt] ? cells[iSt] : txt;   // read the Status column itself when we can
+          const status = (stSrc.match(/(SSP_DM_)?[A-Za-z_ ]*?(Loading[\s_]*In[\s_]*Progress|Finished[\s_]*Loading|Ready[\s_]*to[\s_]*Depart|SCHEDULED|Scheduled|Cancelled|Departed|Completed)/) || [''])[0];
           const since = (txt.match(/Since\s+((?:\d+d\s*)?\d+h\s*\d+m|\d+\s*Hours?(?:\s*\d+m)?)/i) || [])[1] || '';
           const cptCell = iC >= 0 ? cells[iC] || '' : '';
           const cpt = (cptCell.match(/\d{2}-[A-Za-z]{3}-\d{2}\s+\d{2}:\d{2}/) || [])[0] || windowStart;
@@ -408,6 +442,20 @@
   // PART 2 — Trickle page: control panel + runner
   // =========================================================
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // Timer that keeps running when this tab is in the background (Web Worker; falls back to setTimeout) — idea from SDC Sweeper
+  const bgSleep = (() => {
+    let w = null, id = 0; const cb = new Map();
+    try {
+      w = new Worker(URL.createObjectURL(new Blob(['onmessage=e=>setTimeout(()=>postMessage(e.data.id),e.data.ms)'], { type: 'text/javascript' })));
+      w.onmessage = e => { const f = cb.get(e.data); if (f) { cb.delete(e.data); f(); } };
+      w.onerror = () => { w = null; };
+    } catch (_) { w = null; }
+    return ms => new Promise(r => {
+      if (!w) return setTimeout(r, ms);
+      const i = ++id; cb.set(i, r); w.postMessage({ id: i, ms });
+      setTimeout(() => { if (cb.has(i)) { cb.delete(i); r(); } }, ms + 1500);   // safety net
+    });
+  })();
   const log = [];
   let stopFlag = false;
   let queue = []; // {csx, dest, wp, door, uuid, status, note}
@@ -435,6 +483,13 @@
     });
     return map;
   }
+  // Every DD door SSP currently shows Loading In Progress for a destination, earliest CPT first
+  const sspAgeMin = () => { const ssp = GM_getValue('ssp_doors', null); return ssp ? (Date.now() - ssp.ts) / 60000 : Infinity; };
+  function liveDoorsFor(dest) {
+    const ssp = GM_getValue('ssp_doors', null); if (!ssp) return [];
+    return [...new Set(ssp.rows.filter(r => r.dest === dest && /Loading[\s_]*In[\s_]*Progress/i.test(r.status) && /^DD\d{3}$/.test(r.door) && DOOR_UUID[r.door])
+      .sort((a, b) => normCpt(a.cpt).localeCompare(normCpt(b.cpt))).map(r => r.door))];
+  }
   function resolveDoor(dest, prefer) {
     const ov = overrides();
     if (ov[dest]) return { door: ov[dest], src: 'override' };
@@ -454,14 +509,23 @@
   }
 
   // ---------- Trickle page driving ----------
+  // Background FLOW frame (v1.39): FLOW runs inside a small frame so this page — and the panel — never reload.
+  let flowFrame = null;
+  const frameDoc = () => { try { return flowFrame && flowFrame.isConnected ? flowFrame.contentDocument : null; } catch (_) { return null; } };
+  const frameMode = () => !!flowFrame && flowFrame.isConnected;
+  const D = () => (frameMode() ? frameDoc() : document) || document;
   const bodyText = () => {
+    if (frameMode()) { const fd = frameDoc(); return fd && fd.body ? (fd.body.innerText || '').replace(/\s+/g, ' ') : ''; }
     const mine = document.getElementById('tk-wrap');
     const own = mine ? mine.parentElement : null;
     return [...document.body.children].filter(e => e !== own && e.tagName !== 'SCRIPT')
       .map(e => e.innerText || '').join(' ').replace(/\s+/g, ' ');
   };
   function getInput() {
-    return [...document.querySelectorAll('input')].find(i => !i.closest('#tk-wrap') && (!i.getAttribute('type') || /^(text|search)$/i.test(i.type)) && i.offsetParent !== null);
+    const d = D();
+    const sd = d.querySelector('#sd_input');
+    if (sd && sd.offsetParent !== null && !sd.disabled) return sd;
+    return [...d.querySelectorAll('input')].find(i => !i.closest('#tk-wrap') && (!i.getAttribute('type') || /^(text|search)$/i.test(i.type)) && i.offsetParent !== null);
   }
   const isFlow = () => /flow/i.test(location.pathname) || /Scan to identify|Scan package/i.test(bodyText());
   async function scan(value) {
@@ -469,16 +533,17 @@
     if (!inp) throw new Error('scan input not found');
     inp.focus();
     const beforeScan = bodyText();
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const W = inp.ownerDocument.defaultView || window;
+    const setter = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set;
     setter.call(inp, value);
-    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.dispatchEvent(new W.Event('input', { bubbles: true }));
     for (const type of ['keydown', 'keypress', 'keyup']) {
-      inp.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+      inp.dispatchEvent(new W.KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
     }
     await sleep(700);
     // Fallback if the page ignored the synthetic Enter
     if (getInput() === inp && inp.value === value && bodyText() === beforeScan) {   // only if Trickle did nothing at all — never submit twice
-      const btn = document.querySelector('form input[type=submit]');
+      const btn = D().querySelector('form input[type=submit]');
       if (btn) btn.click(); else if (inp.form) inp.form.requestSubmit();
     }
   }
@@ -486,7 +551,7 @@
     const t0 = Date.now();
     while (Date.now() - t0 < timeout) {
       const v = fn(); if (v) return v;
-      await sleep(250);
+      await bgSleep(250);
     }
     return null;
   }
@@ -590,7 +655,7 @@
           if (q.dest && r.dest && q.dest !== r.dest) q.note = `dest mismatch: list ${q.dest} vs Rodeo ${r.dest} — using Rodeo`;
           q.dest = r.dest || q.dest;
           if (/^Loaded$/i.test(q.wp)) q.note = 'already Loaded — skip';
-          else if (!/^PickingPicked/i.test(q.wp)) q.note = `work pool ${q.wp} — skip`;
+          else if (!/^(PickingPicked|Crossdock)/i.test(q.wp)) q.note = `work pool ${q.wp} — skip`;
           else {
             const d = resolveDoor(q.dest, it.door);
             if (!d.door) q.note = d.src;
@@ -611,72 +676,226 @@
     const n = queue.filter(q => q.status === 'ready').length, dests = new Set(queue.filter(q => q.status === 'ready').map(q => q.dest)).size;
     setStatus(`Plan ready: ${n} to trickle across ${dests} destination${dests === 1 ? '' : 's'}, ${queue.filter(q => q.status === 'skip').length} skipped. Review, then Run.`);
   }
-  // ---------- FLOW mode: scan the dock door once, then every csX for that door ----------
-  // Fresh FLOW page = waiting for the dock door scan. Only "Scan package / Add a package" means a door is already open.
+  // ---------- FLOW mode (v1.38): rebuilt with techniques from SDC Sweeper (@lamicbis, HGR5) ----------
+  // - reads FLOW's own scan field (#sd_input), route (#piv_1 "KRB3 -> DEST") and result boxes (#infodisplay*, green = ok, red = error)
+  // - never types into a scan field that already has text; stops if the FLOW destination changes mid-run
+  // - switches doors the proper way: Home -> Leave Ctr -> FLOW -> scan door placard UUID, and resumes the run after the page reloads
+  const FR_KEY = 'flow_run';
+  const frGet = () => { const r = GM_getValue(FR_KEY, null); if (!r || r.ver !== ME || Date.now() - r.ts > 4 * 60000) { if (r) GM_setValue(FR_KEY, null); return null; } return r; };
+  const frSet = r => GM_setValue(FR_KEY, { ...(frGet() || {}), ...r, ts: Date.now(), ver: ME });
   const flowState = () => { const t = bodyText(); if (/Scan package|Add a package/i.test(t)) return 'pkg'; return 'door'; };
-  const pageX = () => [...document.querySelectorAll('div,a,span,button')].find(e => e.textContent.trim() === '[X]' && !e.closest('#tk-wrap'));
-  async function flowReset() {
-    if (flowState() === 'door') return true;
-    const x = pageX(); if (x) { x.click(); await waitFor(() => flowState() === 'door', 5000); }
-    if (flowState() !== 'door') { location.reload(); }
-    return flowState() === 'door';
+  const pageX = () => [...D().querySelectorAll('div,a,span,button')].find(e => e.textContent.trim() === '[X]' && !e.closest('#tk-wrap'));
+  const visEl = e => !!e && e.isConnected && !e.disabled && e.getClientRects().length > 0 && (e.ownerDocument.defaultView || window).getComputedStyle(e).visibility !== 'hidden';
+  const flowHome = () => [...D().querySelectorAll('input.toolbar_buttons[type="submit"]')].find(e => /home\.jpg/i.test(e.style.backgroundImage || (e.ownerDocument.defaultView || window).getComputedStyle(e).backgroundImage || '') && visEl(e));
+  const flowLeave = () => { const e = D().querySelector('#clear_ctr_button'); return visEl(e) && /leave\s*ctr/i.test(String(e.value || e.textContent || '')) ? e : null; };
+  function flowRoute() {
+    const p = D().querySelector('#piv_1');
+    const m = p && p.textContent.match(/\b([A-Z]{3}\d)\s*(?:-+>|=+>|→|➜|»|to)\s*([A-Z0-9]{4})\b/i);
+    if (m) return m[2].toUpperCase();
+    return ((bodyText().match(/Stacking filter\s+(?:[A-Z0-9]{3,5}\s*-\s*>\s*)?([A-Z0-9]{4})/i) || [])[1] || '').toUpperCase();
   }
-  const flowMsg = () => (bodyText().split(/Scan package/i).pop() || '').trim().slice(0, 160);
-  const ERR = /wrong|error|invalid|not found|unable|cannot|can't|already|mismatch|not allowed|does not|failed/i;
-  async function runFlow(limit) {
+  const MSG_SEL = '#infodisplay, #infodisplay_add, .infoDisplay_add';
+  const msgEls = () => [...D().querySelectorAll(MSG_SEL)].filter(e => !e.closest('#tk-wrap'));
+  const msgSig = e => [e.textContent, e.className, e.getAttribute('style'), e.hidden].join('|');
+  const FLOW_ERR = /invalid|error|failed|not found|cannot|can't|unable|already scanned|wrong|not allowed|no active|does not|mismatch/i;
+  // Scan one label into FLOW and wait for FLOW's own answer
+  async function flowSubmit(value) {
+    const inp = getInput();
+    if (!inp || inp.readOnly) return { success: false, unconfirmed: true, message: 'FLOW scan field is not ready' };
+    if (inp.value.trim()) return { success: false, unconfirmed: true, message: 'FLOW scan field already has text — clear it, then Run again' };
+    const before = new Map(msgEls().map(e => [e, msgSig(e)]));
+    const b0 = bodyText(), okRe = new RegExp('Added package\\W*' + value, 'i');
+    // fast submit: type + Enter, no fixed wait; fall back to the form submit only if FLOW ignored the Enter
+    const W = inp.ownerDocument.defaultView || window;
+    const setter = Object.getOwnPropertyDescriptor(W.HTMLInputElement.prototype, 'value').set;
+    inp.focus(); setter.call(inp, value);
+    inp.dispatchEvent(new W.Event('input', { bubbles: true }));
+    for (const type of ['keydown', 'keypress', 'keyup']) inp.dispatchEvent(new W.KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+    let fellBack = false;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 10000) {
+      if (!fellBack && Date.now() - t0 > 1500 && getInput() === inp && inp.value === value && bodyText() === b0) {
+        fellBack = true; const btn = D().querySelector('form input[type=submit]'); if (btn) btn.click(); else if (inp.form) inp.form.requestSubmit();
+      }
+      const fresh = msgEls().filter(e => e.textContent.trim() && visEl(e) && (!before.has(e) || before.get(e) !== msgSig(e)));
+      for (const e of fresh) {
+        const txt = e.textContent.trim().replace(/Failed to fetch container info/ig, '').trim(), col = (e.ownerDocument.defaultView || window).getComputedStyle(e).color;
+        if (!txt) continue;
+        if (okRe.test(txt) || col === 'rgb(0, 128, 0)') return { success: true, message: txt };
+        if (FLOW_ERR.test(txt) || col === 'rgb(255, 0, 0)') return { success: false, message: txt };
+      }
+      const bt = bodyText();
+      if (bt !== b0 && okRe.test(bt)) return { success: true, message: 'Added package ' + value };
+      await bgSleep(50);
+    }
+    return { success: false, unconfirmed: true, message: 'no answer from FLOW within 10 s' };
+  }
+  // Get FLOW onto the right door. Returns 'pkg' (ready to scan cases), 'nav' (page is switching doors), or a failure code.
+  async function flowOpenDoor(g, want) {
+    const route = flowRoute();
+    if (flowState() === 'pkg' && route === want) return 'pkg';
+    if ((flowState() === 'pkg' || route) && frameMode()) {
+      setStatus(`Switching FLOW to ${g.door} in the background (Home → Leave Ctr → FLOW)…`);
+      if (!(await frameNav())) return 'navfail';
+    } else if (flowState() === 'pkg' || route) {
+      const tries = ((frGet() || {}).navTries || 0) + 1;
+      if (tries > 2) return 'navfail';
+      frSet({ queue, stage: 'nav', navTries: tries });
+      setStatus(`FLOW is open on ${route || 'another door'} — switching to ${g.door} (Home → Leave Ctr → FLOW)…`);
+      const btn = flowHome() || flowLeave() || pageX();
+      if (!btn) { GM_setValue(FR_KEY, null); return 'navfail'; }
+      btn.click();
+      await bgSleep(1500);
+      flowMenuNav(() => { if (frGet() && isFlow()) resumeFlow(); });   // if the page did not reload, finish here
+      return 'nav';
+    }
+    const inp = getInput();
+    if (!inp) return 'noinput';
+    if (inp.value.trim()) return 'busy';
+    setStatus(`FLOW: scanning door placard ${g.door}…`);
+    const b0 = bodyText();
+    await scan(g.uuid);
+    return await waitFor(() => {
+      const t = bodyText(); if (t === b0) return null;
+      if (/no active containers/i.test(t)) return 'noactive';
+      const r = flowRoute();
+      if (r && r !== want) return 'wrongdest:' + r;
+      if (r === want || /Scan package|Add a package/i.test(t)) return 'pkg';
+      if (msgEls().some(e => visEl(e) && FLOW_ERR.test(e.textContent.replace(/Failed to fetch container info/ig, '')))) return 'err';
+      return null;
+    }, 10000) || 'timeout';
+  }
+  function resumeFlow() {
+    const fr = frGet(); if (!fr) return;
+    if (!(fr.queue || []).some(q => q.status === 'ready')) { GM_setValue(FR_KEY, null); return; }
+    queue = fr.queue; render();
+    setStatus('FLOW door switched — continuing the run…');
+    setTimeout(() => runFlow(0, true), 1500);
+  }
+  // Open FLOW inside a small frame on this page. Returns false if Sort Center blocks framing (then the run uses this page).
+  async function ensureFlowFrame() {
+    if (frameMode() && frameDoc()) return true;
+    if (GM_getValue('flow_frame_off', false)) return false;
+    const box = document.createElement('div'); box.id = 'tk-ffbox';
+    box.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99998;background:#232f3e;border-radius:6px;padding:3px;box-shadow:0 4px 16px #0005';
+    box.innerHTML = '<div style="color:#fff;font:700 11px sans-serif;padding:2px 4px;display:flex;justify-content:space-between;gap:8px"><span>FLOW (running in the background)</span><span><button id="tk-ffmin" style="font-size:10px">hide</button> <button id="tk-ffx" style="font-size:10px" title="Close the background FLOW">✕</button></span></div>';
+    const f = document.createElement('iframe');
+    f.src = location.origin + '/containerization/flow';
+    f.style.cssText = 'display:block;width:520px;height:300px;border:0;background:#fff';
+    box.appendChild(f); document.body.appendChild(box);
+    flowFrame = f;
+    box.querySelector('#tk-ffmin').onclick = () => { const h = f.style.height !== '1px'; f.style.height = h ? '1px' : '300px'; f.style.width = h ? '1px' : '520px'; box.querySelector('#tk-ffmin').textContent = h ? 'show' : 'hide'; };
+    box.querySelector('#tk-ffx').onclick = () => { stopFlag = true; flowFrame = null; box.remove(); setStatus('Background FLOW closed. Refresh this page before scanning by hand.'); };
+    const ok = await waitFor(() => { const d = frameDoc(); return d && d.readyState === 'complete' && d.body && /containerization/.test(d.location.pathname) ? 1 : null; }, 20000);
+    if (!ok) { flowFrame = null; box.remove(); return false; }
+    await bgSleep(800);
+    return true;
+  }
+  // Inside the frame: Home -> Leave Ctr -> FLOW until FLOW is back on a fresh "scan door" screen (no reload of this page)
+  async function frameNav() {
+    const t0 = Date.now(); let homeAt = 0, leaveAt = 0, flowAt = 0;
+    while (Date.now() - t0 < 30000) {
+      if (stopFlag) return false;
+      const d = frameDoc();
+      if (!d || !d.body || d.readyState !== 'complete') { await bgSleep(150); continue; }
+      const onFlow = /\/flow/i.test(d.location.pathname);
+      if (onFlow && !flowRoute() && flowState() === 'door' && getInput() && Date.now() - flowAt > 600) return true;
+      const leave = flowLeave();
+      if (leave && Date.now() - leaveAt > 3000) { leaveAt = Date.now(); leave.click(); await bgSleep(500); continue; }
+      const tile = d.querySelector('#cell21');
+      if (tile && visEl(tile) && /^FLOW$/i.test(tile.textContent.trim()) && Date.now() - flowAt > 3000) { flowAt = Date.now(); tile.click(); await bgSleep(500); continue; }
+      if (onFlow && Date.now() - homeAt > 5000) { const h = flowHome() || pageX(); if (h) { homeAt = Date.now(); h.click(); await bgSleep(500); continue; } }
+      await bgSleep(150);
+    }
+    return false;
+  }
+  async function runFlow(limit, resumed) {
     stopFlag = false;
     let todo = queue.filter(q => q.status === 'ready'); if (limit) todo = todo.slice(0, limit);
-    if (!todo.length) return setStatus('Nothing ready to run.');
+    if (!todo.length) { GM_setValue(FR_KEY, null); return setStatus('Nothing ready to run.'); }
+    // One group per DESTINATION, biggest destination first. Scan all of its csX, then switch to the next destination's door
+    // and keep going without stopping, until the queue is done.
     const groups = [];
-    todo.forEach(q => { let g = groups.find(x => x.door === q.door); if (!g) { g = { door: q.door, uuid: q.uuid, items: [] }; groups.push(g); } g.items.push(q); });
-    if (!confirm(`FLOW: ${todo.length} container(s) into ${groups.length} door(s) — ${groups.map(g => g.door + ' ×' + g.items.length).join(', ')}. These are REAL moves.`)) return;
+    todo.forEach(q => { const k = (q.dest || '').toUpperCase(); let g = groups.find(x => x.dest === k); if (!g) { g = { dest: k, door: q.door, uuid: q.uuid, items: [] }; groups.push(g); } g.items.push(q); });
+    const saved = resumed ? ((frGet() || {}).order || []) : [];
+    if (saved.length) groups.sort((a, b) => (saved.indexOf(a.dest) + 1 || 999) - (saved.indexOf(b.dest) + 1 || 999));   // keep the order picked at the start
+    else groups.sort((a, b) => b.items.length - a.items.length);
+    if (!resumed && !confirm(`FLOW: ${todo.length} container(s), loaded by destination (biggest first):\n${groups.map((g, i) => `${i + 1}. ${g.dest} → ${g.door} ×${g.items.length}`).join('\n')}\n\nThe tool switches doors by itself between destinations. These are REAL moves.`)) return;
+    if (!resumed) frSet({ queue, stage: 'run', navTries: 0, order: groups.map(g => g.dest) });
+    if (!frameMode()) {
+      setStatus('Opening FLOW in the background…');
+      if (!(await ensureFlowFrame())) setStatus('Background FLOW could not open here — running on this page (the panel will blink on door switches).');
+    }
+    const allOrder = (frGet() || {}).order || groups.map(g => g.dest);
+    const fail = (g, note) => { g.items.forEach(q => { if (q.status === 'ready') { q.status = 'failed'; q.note = note; log.push({ time: new Date().toISOString(), ...q }); } }); render(); };
     for (const g of groups) {
       if (stopFlag) { setStatus('Stopped by user.'); break; }
-      // If FLOW is already on "Scan package" for the right destination, keep using it — no door scan needed.
-      const curSf = () => ((bodyText().match(/Stacking filter\s+(?:[A-Z0-9]{3,5}\s*-\s*>\s*)?([A-Z0-9]{4})/i) || [])[1] || '').toUpperCase();
-      const want = [...new Set(g.items.map(q => (q.dest || '').toUpperCase()))];
-      let d;
-      if (flowState() === 'pkg' && want.length === 1 && curSf() === want[0]) {
-        d = 'pkg'; setStatus(`FLOW: already on ${want[0]} — scanning packages…`);
-      } else {
-        if (!(await flowReset())) { setStatus(`Halted: FLOW is open on ${curSf() || 'another'} destination and [X] didn't return to "Scan to identify". Open FLOW fresh from the Sort Center menu, then Run again.`); break; }
-        setStatus(`FLOW: scanning door ${g.door}…`);
-        const b0 = bodyText(); await scan(g.uuid);
-        d = await waitFor(() => { const t = bodyText(); if (t === b0) return null; if (/no active containers/i.test(t)) return 'noactive'; if (/Scan package|Add a package|Container ID\s+YTR/i.test(t)) return 'pkg'; if (ERR.test(t) && !/Failed to fetch container info/i.test(t)) return 'err'; return null; }, 10000);
+      const want = g.dest;
+      const pos = allOrder.indexOf(want) + 1;
+      // Re-check the door against the LATEST SSP data right before scanning (a trailer may have moved doors since queueing)
+      const manual = g.items.some(q => q.override) || !!overrides()[want];
+      const live = liveDoorsFor(want);
+      const setDoor = dd => { const old = g.door; g.door = dd; g.uuid = DOOR_UUID[dd]; g.items.forEach(q => { if (q.status === 'ready') { q.door = dd; q.uuid = g.uuid; if (old !== dd) q.note = `door updated ${old} → ${dd} (SSP)`; } }); render(); };
+      if (sspAgeMin() > 10) { fail(g, `not scanned: SSP data is ${Math.round(sspAgeMin())} min old — refresh the SSP tab, then Run again`); continue; }
+      if (!live.length) { fail(g, `not scanned: SSP shows no Loading In Progress trailer for ${want} right now`); continue; }
+      if (!live.includes(g.door)) {
+        if (manual) { fail(g, `not scanned: ${g.door} is not Loading In Progress for ${want} in SSP (SSP shows ${live.join('/')})`); continue; }
+        setStatus(`${want}: ${g.door} is not Loading In Progress — using ${live[0]} (SSP)`); setDoor(live[0]);
       }
+      const tried = new Set();
+      setStatus(`Destination ${pos}/${allOrder.length}: ${want} at ${g.door} (${g.items.length} csX) — opening door…`);
+      let d = await flowOpenDoor(g, want);
+      tried.add(g.door);
+      // "No active containers" on this door: try any other door SSP shows loading for this destination
+      while (d === 'noactive' && !manual) {
+        const next = liveDoorsFor(want).find(x => !tried.has(x));
+        if (!next) break;
+        setStatus(`${want}: ${g.door} has no active trailer in FLOW — trying ${next} (SSP)…`);
+        setDoor(next); tried.add(next);
+        if (frameMode()) await frameNav();
+        d = await flowOpenDoor(g, want);
+      }
+      if (d === 'nav') return;                                   // page is switching doors; the run continues after it loads
+      if (d === 'navfail') { setStatus(`Halted: could not switch FLOW to ${g.door}. Click Home → Leave Ctr → FLOW yourself, then Run all ready.`); GM_setValue(FR_KEY, null); break; }
       if (d !== 'pkg') {
-        g.items.forEach(q => { q.status = 'failed'; q.note = d === 'noactive' ? `FLOW: "Scanned area has no active containers" — ${g.door} has no trailer attached in Sort Center. Attach/open the trailer at ${g.door} (see leadership), then Run again` : `door ${g.door} not accepted by FLOW` + (d === 'err' ? ': ' + bodyText().slice(0, 140) : ' (timeout)'); log.push({ time: new Date().toISOString(), ...q }); });
-        render(); await flowReset(); continue;
+        fail(g, d === 'noactive' ? `FLOW: "Scanned area has no active containers" on ${[...tried].join(', ')} — no trailer attached in Sort Center for ${want}. Refresh the SSP tab, check the door, then queue again`
+          : d === 'busy' ? 'FLOW scan field already had text — clear it, then Run again'
+          : d === 'noinput' ? 'FLOW scan field not found on the page'
+          : /^wrongdest:/.test(d) ? `${g.door} opened ${d.slice(10)} in FLOW, but these cases are ${want} — not scanned`
+          : d === 'err' ? `door ${g.door} rejected by FLOW: ` + (msgEls().map(e => e.textContent.trim()).filter(Boolean).join(' ') || '').slice(0, 140)
+          : `no answer from FLOW after scanning door ${g.door}`);
+        if (/^wrongdest:/.test(d)) { GM_setValue(FR_KEY, null); setStatus(`Halted: ${g.door} is loading ${d.slice(10)} in FLOW, not ${want}.`); break; }
+        continue;
       }
-      const head = bodyText();
-      const trailer = (head.match(/(?:Trailer|Container) ID\s+(YTR\S+|\S+)/i) || [])[1] || '';
-      const sf = ((head.match(/Stacking filter\s+(?:[A-Z0-9]{3,5}\s*-\s*>\s*)?([A-Z0-9]{4})/i) || [])[1] || '').toUpperCase();
+      frSet({ navTries: 0 });
+      const trailer = (bodyText().match(/(?:Trailer|Container) ID:?\s+(YTR\S+)/i) || [])[1] || '';
+      let halted = false;
       for (const q of g.items) {
         if (stopFlag) break;
         if (!queue.includes(q) || q.status !== 'ready') continue;
-        if (sf && q.dest && sf !== q.dest.toUpperCase()) {
-          q.status = 'failed'; q.note = `not scanned: ${g.door} is loading ${sf}, case is ${q.dest}`; render(); continue;
-        }
-        setStatus(`FLOW ${g.door} → ${trailer || sf}: scanning ${q.csx}…`);
-        const b1 = bodyText(); await scan(q.csx);
-        const okRe = new RegExp('Added package\\W*' + q.csx, 'i');
-        const r = await waitFor(() => {
-          const t = bodyText();
-          if (okRe.test(t)) return 'ok';
-          if (t === b1) return null;
-          if (!/Scan package/i.test(t)) return 'lost';
-          if (ERR.test(flowMsg().replace(/Failed to fetch container info/ig, ''))) return 'err';
-          return null;
-        }, 10000);
-        q.status = r === 'ok' ? 'moved' : 'failed';
-        q.note = r === 'ok' ? `moved -> ${trailer} (FLOW ${g.door})` : r === 'err' ? 'rejected by FLOW: ' + flowMsg() : r === 'lost' ? 'FLOW left the Scan package screen' : 'no confirmation from FLOW (timeout)';
+        const r0 = flowRoute();
+        if (r0 && r0 !== want) { halted = true; setStatus(`Halted: FLOW destination changed to ${r0} during the run. Remaining cases kept as ready.`); break; }
+        if ((q.dest || '').toUpperCase() !== want) { q.status = 'failed'; q.note = `not scanned: ${g.door} is loading ${want}, case is ${q.dest}`; render(); continue; }
+        const left = g.items.filter(x => x.status === 'ready').length;
+        setStatus(`Destination ${pos}/${allOrder.length}: ${want} at ${g.door} → ${trailer || want} · scanning ${q.csx} · ${left} left for ${want}`);
+        const r = await flowSubmit(q.csx);
+        if (r.success) { q.status = 'moved'; q.note = `moved -> ${trailer || want} (FLOW ${g.door})`; }
+        else if (/already scanned/i.test(r.message) && !r.unconfirmed) { q.status = 'skip'; q.note = 'already scanned in FLOW — skipped'; }
+        else if (r.unconfirmed) { q.status = 'failed'; q.note = `${r.message} — check this csX in FLOW before running again`; halted = true; }
+        else { q.status = 'failed'; q.note = 'rejected by FLOW: ' + r.message.slice(0, 140); }
         log.push({ time: new Date().toISOString(), ...q }); render();
-        if (r === 'lost') break;                     // next door group will reset the screen
-        await sleep(700);
+        frSet({ queue });
+        if (halted) { setStatus(`Halted for safety on ${q.csx}: ${q.note}`); break; }
+        await waitFor(() => { const i = getInput(); return i && !i.value.trim(); }, 1500);   // next scan as soon as FLOW's field is clear
+        await bgSleep(GM_getValue('flow_gap', 150));
       }
+      if (halted) break;
+      const moved = g.items.filter(x => x.status === 'moved').length;
+      if (allOrder.indexOf(want) + 1 < allOrder.length) setStatus(`${want} done (${moved}/${g.items.length} loaded) — moving to the next destination…`);
     }
-    const m = queue.filter(q => q.status === 'moved').length;
-    setStatus(`FLOW done. Moved ${m}. See table / export log.`);
+    GM_setValue(FR_KEY, null);
+    if (frameMode() && !stopFlag) setTimeout(() => { const st = el('#tk-status'); if (st && !/^Halted/.test(st.textContent)) st.textContent += ' Background FLOW left open — close it (✕) and refresh this page before scanning by hand.'; }, 50);
+    if (!stopFlag) { const m = queue.filter(q => q.status === 'moved').length; if (!/^Halted/.test(el('#tk-status').textContent)) setStatus(`FLOW done. Moved ${m}. See table / export log.`); }
   }
 
   async function run(limit, resumed) {
@@ -691,6 +910,12 @@
       if (noTrailer[q.dest] >= 2) { q.status = 'failed'; q.note = `skipped: Trickle can't find a trailer for ${q.dest} (2 cases in a row). See leadership / use FLOW`; render(); continue; }
       if (stopFlag) { setStatus('Stopped by user.'); break; }
       if (!queue.includes(q) || q.status !== 'ready') continue; // removed with ✕
+      { const live = liveDoorsFor(q.dest);   // only trickle into a door SSP shows Loading In Progress right now
+        if (sspAgeMin() > 10) { q.status = 'failed'; q.note = 'not scanned: SSP data is old — refresh the SSP tab'; render(); continue; }
+        if (!live.includes(q.door)) {
+          if (!q.override && live.length) { q.note = `door updated ${q.door} → ${live[0]} (SSP Loading In Progress)`; q.door = live[0]; q.uuid = DOOR_UUID[live[0]]; render(); }
+          else { q.status = 'failed'; q.note = live.length ? `not scanned: ${q.door} is not Loading In Progress (SSP shows ${live.join('/')})` : `not scanned: no Loading In Progress trailer for ${q.dest} in SSP`; render(); continue; }
+        } }
       if (!(await ensureReady(todo.slice(n)))) return;           // page reloading; run resumes after load
       setStatus(`Trickling ${q.csx} -> ${q.dest}/${q.door}...`);
       let res;
@@ -806,7 +1031,7 @@
   setInterval(() => { const m = el('#tk-mode'); if (m) m.textContent = isFlow() ? 'FLOW mode' : 'TRICKLE mode'; }, 1000);
 
   // ---------- Loading-trailer board (SSP feed + Rodeo PickingPicked) ----------
-  let picked = [], pickedTs = 0, pickedErr = '';
+  let picked = [], pickedTs = 0, pickedErr = '', xdock = [];
   const openRows = new Set();
   async function refreshRodeo() {
     el('#sp-s').textContent = 'Pulling Rodeo PickingPicked…';
@@ -814,6 +1039,8 @@
       picked = await rodeoAllPages(`${RODEO}/ItemList?_enabledColumns=on&WorkPool=PickingPicked&enabledColumns=OUTER_SCANNABLE_ID&enabledColumns=OUTER_CONTAINER_TYPE&shipmentType=TRANSSHIPMENTS`);
       pickedTs = Date.now(); pickedErr = '';
     } catch (e) { pickedErr = e.message; }
+    try { xdock = await rodeoAllPages(`${RODEO}/ItemList?_enabledColumns=on&WorkPool=Crossdock&enabledColumns=OUTER_SCANNABLE_ID&enabledColumns=OUTER_CONTAINER_TYPE&shipmentType=TRANSSHIPMENTS`); }
+    catch (e) { xdock = []; }
     renderBoard();
   }
   const rowFilter = {};
@@ -1335,7 +1562,39 @@
         btn(curDwell(60, c || undefined).length, c ? 'Queue >1h' : 'Queue Current CPT >1h', c, 60, '#fff3b0', '#7a5c00', '#000'),
         btn(curDwell(-1, c || undefined).length, c ? 'Queue all' : 'Queue all Current CPT', c, -1, '#fff3b0', '#7a5c00', '#000'));
       if (dests.length) { const d = document.createElement('span'); d.textContent = dests.join(' · '); d.style.cssText = 'font-size:11px;color:#555'; row.append(d); }
-      return row; }));
+      return row; }), xdockRow());
+  }
+  // Crossdock cases (Rodeo work pool Crossdock) for any destination with a loading trailer -> that trailer's door
+  function xdockItems(minMin) {
+    const ssp = GM_getValue('ssp_doors', null);
+    const loads = ssp ? ssp.rows.filter(r => isLoading(r.status)).sort((a, b) => normCpt(a.cpt).localeCompare(normCpt(b.cpt))) : [];
+    const items = [], seen = new Set();
+    loads.forEach(l => xdock.filter(p => p.dest === l.dest && (minMin < 0 || dwellMin(p.dwell) >= minMin))
+      .forEach(p => { if (!seen.has(p.csx)) { seen.add(p.csx); items.push({ csx: p.csx, dest: p.dest, door: l.door, cpt: normCpt(l.cpt) }); } }));
+    return items;
+  }
+  function queueXdock(minMin, label) {
+    const items = xdockItems(minMin);
+    if (!items.length) return setStatus(`No Crossdock csX ${label} for the loading trailers.`);
+    if (!confirm(`Add ${items.length} Crossdock csX ${label} (${[...new Set(items.map(i => i.dest))].join(', ')}) to the queue?`)) return;
+    stopFlag = false; setStatus(`Verifying ${items.length} Crossdock csX…`);
+    buildPlan(items, true); setTimeout(dwInfo, 300);
+  }
+  function xdockRow() {
+    const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:2px';
+    const tag = document.createElement('b'); tag.textContent = 'Crossdock'; tag.style.cssText = 'min-width:92px;font-size:12px;color:#6a1b9a';
+    const mk = (n, label, min, on, bd, tx) => { const b = document.createElement('button');
+      b.textContent = `➕ ${label} (${n})`;
+      b.style.cssText = `font-weight:700;padding:4px 10px;border:1px solid ${n ? bd : '#0d652d'};background:${n ? on : '#188038'};color:${n ? tx : '#fff'}`;
+      b.onclick = () => queueXdock(min, min === 120 ? 'dwelling 2h+' : min === 60 ? 'dwelling 1h+' : ''); return b; };
+    row.append(tag,
+      mk(xdockItems(120).length, 'Queue >2h', 120, '#d93025', '#a50e0e', '#fff'),
+      mk(xdockItems(60).length, 'Queue >1h', 60, '#efe0f7', '#6a1b9a', '#000'),
+      mk(xdockItems(-1).length, 'Queue all', -1, '#efe0f7', '#6a1b9a', '#000'));
+    const ds = [...new Set(xdockItems(-1).map(i => i.dest))];
+    const d = document.createElement('span'); d.style.cssText = 'font-size:11px;color:#555';
+    d.textContent = ds.length ? ds.join(' · ') : `${xdock.length} Crossdock csX in Rodeo, none for loading trailers`; row.append(d);
+    return row;
   }
   // ---------- Update check (GitHub) ----------
   const DEFAULT_UPD = 'https://raw.githubusercontent.com/sorianouri93-lab/PickingPicked-Dwell-Management/main/KRB3_Auto_Loader.user.js';
@@ -1366,6 +1625,7 @@
   el('#tk-dwell3').onclick = () => printDwell(null, el('#tk-dwell3'), 'all');
 
   setInterval(dwInfo, 15000); setTimeout(dwInfo, 1500);
+  if (isFlow() && frGet() && ['nav', 'door', 'run'].includes(frGet().stage) && frGet().stage !== 'run') resumeFlow();
   (() => {
     const r = GM_getValue('tk_resume', null);
     if (!r || Date.now() - r.ts > 3 * 60000 || r.ver !== ((typeof GM_info !== 'undefined' && GM_info.script.version) || '')) { if (r) GM_setValue('tk_resume', null); return; }
@@ -1447,7 +1707,7 @@
   // Clear queue
   el('#tk-clear').onclick = () => {
     if (queue.some(q => q.status === 'ready') && !confirm('Clear the queue? (Already-moved containers are not affected.)')) return;
-    stopFlag = true; queue = []; GM_setValue('tk_resume', null); render(); setStatus('Queue cleared (saved run state cleared too).');
+    stopFlag = true; queue = []; GM_setValue('tk_resume', null); GM_setValue('flow_run', null); render(); setStatus('Queue cleared (saved run state cleared too).');
   };
 
   el('#tk-date').value = new Date().toLocaleDateString('en-CA');
@@ -1494,7 +1754,7 @@
     } catch (e) { setStatus('Rodeo scrape failed: ' + e.message); }
   };
   el('#tk-run').onclick = () => run(0);
-  el('#tk-stop').onclick = () => { stopFlag = true; setStatus('Stopping after current container...'); };
+  el('#tk-stop').onclick = () => { stopFlag = true; GM_setValue('flow_run', null); setStatus('Stopping after current container...'); };
   el('#tk-export').onclick = exportLog;
 
   }  // end MAIN
