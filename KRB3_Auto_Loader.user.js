@@ -2,7 +2,7 @@
 // @name         SDC Auto Sweeper
 // @namespace    krb3.trickle
 // @author       sorianou
-// @version      1.41
+// @version      1.41.1
 // @description  Drop a csX file or scrape Rodeo, verify each csX in Rodeo, look up the live SSP door, and trickle to the door UUID.
 // @match        https://sortcenter-menu-na.amazon.com/containerization/trickle*
 // @match        https://sortcenter-menu-na.amazon.com/containerization/flow*
@@ -129,7 +129,7 @@
       });
     });
   }
-  function parseItemList(html, all) {
+  function parseItemList(html, all, anyId) {   // anyId: keep every scannable (Crossdock items are often not csX)
     const doc = new DOMParser().parseFromString(html, 'text/html');
     for (const t of doc.querySelectorAll('table')) {
       const heads = [...t.querySelectorAll('thead th, tr:first-child th')].map(h => h.textContent.trim());
@@ -138,7 +138,7 @@
       const col = n => heads.indexOf(n);
       const iD = col('Destination Warehouse ID'), iW = col('Work Pool'), iN = col('Need To Ship By Date'),
             iP = col('Process Path'), iO = col('Outer Scannable ID'), iOT = col('Outer Container Type'),
-            iQ = col('Quantity'), iDw = col('Dwell Time'), iSt = col('Status');
+            iQ = col('Quantity'), iDw = col('Dwell Time'), iSt = col('Status'), iSF = col('Stacking Filter');
       const visText = td => {
         const k = td.cloneNode(true);
         k.querySelectorAll('[hidden],[style*="display:none"],[style*="display: none"],.hidden,.hide,.sortValue,.sort-value,.sortkey').forEach(n => n.remove());
@@ -155,27 +155,29 @@
           c[iDw] = visText(k);
         }
         const g = i => (i >= 0 ? c[i] : '') || '';
-        return { csx: g(iS), dest: g(iD), wp: g(iW), cpt: g(iN), pp: g(iP), outer: g(iO),
+        let dest = g(iD);
+        if (!/^[A-Z0-9]{4}$/.test(dest)) dest = ((g(iSF).match(/->\s*([A-Z0-9]{4})/) || [])[1]) || dest;   // Crossdock: destination is in the stacking filter
+        return { csx: g(iS), dest, sf: g(iSF), wp: g(iW), cpt: g(iN), pp: g(iP), outer: g(iO),
                  outerType: g(iOT), qty: g(iQ), dwell: dwM !== null ? `${dwM}m|${g(iDw)}` : g(iDw), status: g(iSt) };
       });
-      const keep = parsed.filter(r => /^csX/.test(r.csx) || (all && /^paX/.test(r.outer)));
+      const keep = parsed.filter(r => /^csX/.test(r.csx) || (anyId && r.csx && !/^paX|^dz-/i.test(r.csx)) || (all && /^paX/.test(r.outer)));
       keep.total = parsed.length;
       return keep;
     }
     return [];
   }
   // Rodeo pages ItemList at 1000 rows; walk every page (pager.<TYPE>.currentPage=N).
-  async function rodeoAllPages(baseUrl, maxPages = 15, all = false) {
+  async function rodeoAllPages(baseUrl, maxPages = 15, all = false, anyId = false) {
     const type = (baseUrl.match(/shipmentType=([A-Z_]+)/) || [])[1] || 'TRANSSHIPMENTS';
     const out = [], seen = new Set();
     let pages = 0;
     for (let n = 1; n <= maxPages; n++) {
       const url = baseUrl + `&pager.${type}.pageSize=1000&pager.${type}.currentPage=${n}`;
-      const rows = parseItemList(await rodeoGet(url), all);
+      const rows = parseItemList(await rodeoGet(url), all, anyId);
       pages = n;
       let added = 0;
       rows.forEach(r => {
-        const k = /^csX/.test(r.csx) ? r.csx : 'pa:' + r.outer + '|' + r.dest;   // no csX -> count the paX once
+        const k = r.csx && !/^paX/i.test(r.csx) && (anyId || /^csX/.test(r.csx)) ? r.csx : 'pa:' + r.outer + '|' + r.dest;   // no csX -> count the paX once
         if (!seen.has(k)) { seen.add(k); out.push(r); added++; }
       });
       if ((rows.total ?? rows.length) < 990 || added === 0) break;
@@ -466,7 +468,7 @@
 
   async function verifyInRodeo(csx) {
     const html = await rodeoGet(`${RODEO}/ItemList?_enabledColumns=on&enabledColumns=OUTER_SCANNABLE_ID&scannableId=${encodeURIComponent(csx)}`);
-    const rows = parseItemList(html).filter(r => r.csx === csx);
+    const rows = parseItemList(html, false, true).filter(r => r.csx === csx);
     return rows[0] || null;
   }
   async function scrapeRodeo(dateStr, timeStr, processPath) {
@@ -1057,7 +1059,8 @@
       picked = await rodeoAllPages(`${RODEO}/ItemList?_enabledColumns=on&WorkPool=PickingPicked&enabledColumns=OUTER_SCANNABLE_ID&enabledColumns=OUTER_CONTAINER_TYPE&shipmentType=TRANSSHIPMENTS`);
       pickedTs = Date.now(); pickedErr = '';
     } catch (e) { pickedErr = e.message; }
-    try { xdock = await rodeoAllPages(`${RODEO}/ItemList?_enabledColumns=on&WorkPool=Crossdock&enabledColumns=OUTER_SCANNABLE_ID&enabledColumns=OUTER_CONTAINER_TYPE&shipmentType=TRANSSHIPMENTS`); }
+    try { xdock = await rodeoAllPages(`${RODEO}/ItemList?_enabledColumns=on&WorkPool=Crossdock&enabledColumns=OUTER_SCANNABLE_ID&enabledColumns=OUTER_CONTAINER_TYPE&enabledColumns=OUTER_OUTER_SCANNABLE_ID&enabledColumns=STACKING_FILTER&shipmentType=TRANSSHIPMENTS`, 15, false, true);
+      xdock = xdock.filter(r => r.dest); }
     catch (e) { xdock = []; }
     renderBoard();
   }
@@ -1604,7 +1607,7 @@
     const loads = ssp ? ssp.rows.filter(r => isLoading(r.status)).sort((a, b) => normCpt(a.cpt).localeCompare(normCpt(b.cpt))) : [];
     const items = [], seen = new Set();
     loads.forEach(l => xdock.filter(p => p.dest === l.dest && (minMin < 0 || dwellMin(p.dwell) >= minMin))
-      .forEach(p => { if (!seen.has(p.csx)) { seen.add(p.csx); items.push({ csx: p.csx, dest: p.dest, door: l.door, cpt: normCpt(l.cpt) }); } }));
+      .forEach(p => { if (!seen.has(p.csx)) { seen.add(p.csx); items.push({ csx: p.csx, dest: p.dest, door: l.door, cpt: normCpt(l.cpt), wp: p.wp || 'Crossdock' }); } }));
     return items;
   }
   function queueXdock(minMin, label) {
